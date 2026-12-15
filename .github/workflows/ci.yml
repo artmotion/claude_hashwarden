@@ -38,7 +38,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-targets
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-targets --no-fail-fast 2>&1 | tee test-output.txt
+      - name: Failures as annotations
+        if: failure()
+        shell: bash
+        run: |
+          # Turn the failure details into one annotation (readable via the checks API).
+          msg=$(grep -E -A12 "panicked at|^---- |error\[|^error:" test-output.txt | head -150 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=test failures::${msg}"
 
   coverage:
     name: coverage (${{ matrix.os }})
