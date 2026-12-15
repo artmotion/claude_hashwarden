@@ -2,6 +2,21 @@
 
 Mirror of the newest entry in the 2ndBrain note "Hashwarden Progress Log". Update both together.
 
+## Step C (2026-12-16): privilege split
+
+- `hashwarden_os::broker`: length-prefixed JSON frames, ops stat / list / open / status / priority, out-of-order answers routed by request id, small server thread pool.
+- Unix: socketpair, descriptors passed with `SCM_RIGHTS`; root start -> worker as user `hashwarden` (setuid/setgid, supplementary groups dropped), cap start -> ambient caps cleared + `no_new_privs`.
+- Windows: two anonymous pipes, inheritable child ends, files handed over with `DuplicateHandle`; worker removes all token privileges except SeChangeNotify.
+- CLI: all file access goes through `FsAccess` (Direct or BrokerClient); `--no-split`, `HASHWARDEN_SPLIT=0|force`, `HASHWARDEN_WORKER_USER`.
+- Tested: in-process broker tests (concurrency, walker equality, broken channel), binary e2e with forced split; manual root -> `hashwarden` user test (database owned by the worker user, root-only 0700 folder still read through the broker).
+- Open: Windows worker still has the elevated group membership (only privileges removed); a restricted token via CreateRestrictedToken + CreateProcessAsUser is a follow-up.
+
+## Step A (2026-12-15): constant-memory design
+
+- Sort key (path components joined by 0x00) everywhere; runs stored in sort-key order; compare = merge join of two sorted streams; added/removed spilled to a temp SQLite file and paired with indexed window queries; reports streamed.
+- Dupes stream one (size, digest) bucket at a time.
+- 300k files: init 21 MB peak, full check 49 MB, quick check with 1014 changes 62 MB, dupes 61 MB / 3 s. Memory does not grow with the file count except for SQLite page cache.
+
 ## Milestone 1 (2026-12-15): first working version
 
 Done:

@@ -321,3 +321,41 @@ fn binary_smoke_test() {
     assert!(String::from_utf8(out).unwrap().contains("Usage"));
     assert!(err.is_empty());
 }
+
+/// The real binary with a forced privilege split: a reader process plus a
+/// worker process talking over the broker channel. Same results as in-process.
+#[test]
+fn privilege_split_binary() {
+    let e = env("");
+    let bin = || {
+        let mut c = Command::cargo_bin("hashwarden").unwrap();
+        // A missing worker user keeps a root test run on its own uid.
+        c.env("HASHWARDEN_SPLIT", "force")
+            .env("HASHWARDEN_WORKER_USER", "hw-test-no-such-user")
+            .env_remove("HASHWARDEN_BROKER")
+            .arg("--config")
+            .arg(&e.config);
+        c
+    };
+    bin()
+        .args(["config", "check"])
+        .assert()
+        .stdout(predicate::str::contains("privilege split active"));
+    bin()
+        .arg("init")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("baseline created: run 1"));
+    std::fs::write(e.root.join("docs/report.txt"), b"changed numbers").unwrap();
+    bin()
+        .arg("check")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(p(&e.root, "docs/report.txt")))
+        .stderr(predicate::str::contains("privileged reader"));
+    // Opt-out: one process, no reader lines.
+    bin()
+        .args(["--no-split", "config", "check"])
+        .assert()
+        .stdout(predicate::str::contains("privilege split active").not());
+}

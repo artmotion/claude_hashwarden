@@ -61,6 +61,22 @@ globs = ["*.tmp"]
 globs = ["*.log"]
 ```
 
+## Privilege split
+
+Started with read privileges, Hashwarden runs as two processes:
+
+- a small **privileged reader** that only lists directories, reads metadata and opens files read-only (never following symlinks);
+- an **unprivileged worker** (the same executable, started again) that parses the config, hashes, writes the database and renders reports. Opened files are passed to it as descriptors (Unix, `SCM_RIGHTS`) or duplicated handles (Windows), so file content never travels through the channel.
+
+| Started as | Worker runs as |
+|---|---|
+| Linux root | system user `hashwarden` (override with `HASHWARDEN_WORKER_USER`); give that user the `data_dir`. Without that user: one process plus a warning. |
+| Linux with `CAP_DAC_READ_SEARCH` | same user, all capabilities cleared, `no_new_privs` |
+| Windows, elevated / `SeBackupPrivilege` | same account, every token privilege removed except change-notify |
+| anything else | no split needed, one process |
+
+`--no-split` or `HASHWARDEN_SPLIT=0` turns it off. `config check` shows whether the split is active.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |

@@ -577,8 +577,12 @@ dependencies = [
 name = "hashwarden-os"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "hashwarden-core",
+ "hex",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
 ]

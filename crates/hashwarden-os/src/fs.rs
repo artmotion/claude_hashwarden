@@ -29,6 +29,15 @@ pub trait FsAccess: Send + Sync {
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;
     /// Open a regular file read-only for hashing (symlinks not followed).
     fn open(&self, path: &Path) -> io::Result<(File, AtimeMode)>;
+    /// Privilege situation of whoever reads the files.
+    fn privileges(&self) -> Vec<(bool, String)> {
+        crate::privilege_status()
+    }
+    /// Apply a priority to a separate reading process, if there is one.
+    /// `None` means "same process, nothing to do here".
+    fn apply_priority(&self, _p: hashwarden_core::config::Priority) -> Option<String> {
+        None
+    }
 }
 
 /// Direct access from the current process.
@@ -87,6 +96,11 @@ mod tests {
         assert_eq!(fs.stat(&dir.path().join("a")).unwrap().size, 1);
         assert!(fs.open(&dir.path().join("a")).is_ok());
         assert!(fs.list(&dir.path().join("zzz")).is_err());
+        assert!(!fs.privileges().is_empty());
+        assert!(
+            fs.apply_priority(hashwarden_core::config::Priority::Normal)
+                .is_none()
+        );
         assert!(fs.stat(&dir.path().join("zzz")).is_err());
     }
 }

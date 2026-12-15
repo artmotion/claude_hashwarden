@@ -11,6 +11,34 @@ use hashwarden_core::model::{FileKind, FileRecord, RunMode};
 use hashwarden_core::rules::{Decision, RuleSet};
 use hashwarden_core::validate;
 use hashwarden_os::fs::{Direct, FsAccess};
+
+static FS: std::sync::OnceLock<Box<dyn FsAccess>> = std::sync::OnceLock::new();
+static SPLIT_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Use this file-system access for the rest of the process (the worker side
+/// of the privilege split installs its broker client here). First call wins.
+pub fn set_fs(fs: Box<dyn FsAccess>) {
+    let _ = FS.set(fs);
+}
+
+/// Remember why no privilege split happened, to show it where privileges are reported.
+pub fn set_split_note(note: String) {
+    if !note.is_empty() {
+        let _ = SPLIT_NOTE.set(note);
+    }
+}
+
+fn fs() -> &'static dyn FsAccess {
+    FS.get().map(|b| b.as_ref()).unwrap_or(&Direct)
+}
+
+fn privilege_lines() -> Vec<(bool, String)> {
+    let mut lines = fs().privileges();
+    if let Some(note) = SPLIT_NOTE.get() {
+        lines.push((false, note.clone()));
+    }
+    lines
+}
 use hashwarden_os::walk::{WalkEvent, WalkOptions, walk};
 use hashwarden_report::compare::compare_streams;
 use hashwarden_report::dupes::find_duplicates_stream;
@@ -26,6 +54,9 @@ pub struct Cli {
     /// Config file (default: $HASHWARDEN_CONFIG or the OS default location).
     #[arg(short, long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Run everything in one process even when privileged (no privileged reader process).
+    #[arg(long, global = true)]
+    pub no_split: bool,
     /// Command.
     #[command(subcommand)]
     pub command: Command,
@@ -262,7 +293,10 @@ fn run_scan(
         Ok(text) => writeln!(err, "priority: {priority} ({text})")?,
         Err(e) => writeln!(err, "priority: could not set {priority}: {e}")?,
     }
-    for (ok, line) in hashwarden_os::privilege_status() {
+    if let Some(text) = fs().apply_priority(priority) {
+        writeln!(err, "priority: {text}")?;
+    }
+    for (ok, line) in privilege_lines() {
         if !ok {
             writeln!(err, "warning: {line}")?;
         }
@@ -274,7 +308,7 @@ fn run_scan(
     let host = hashwarden_os::hostname();
     let threads = ctx.cfg.effective_threads(hashwarden_os::cpu_count());
     let reference: Option<RecordIter> = reference.map(|id| store.files_sorted(id)).transpose()?;
-    let fs: &dyn FsAccess = &Direct;
+    let fs: &dyn FsAccess = fs();
     let req = ScanRequest {
         config: &ctx.cfg,
         rules: &ctx.rules,
@@ -334,7 +368,7 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
             if code < 2 {
                 let ctx = load(path)?;
                 write!(out, "{}", validate::rule_table(&ctx.rules))?;
-                for (ok, line) in hashwarden_os::privilege_status() {
+                for (ok, line) in privilege_lines() {
                     writeln!(out, "{}: {line}", if ok { "info" } else { "warning" })?;
                     if !ok {
                         code = code.max(1);
@@ -402,7 +436,7 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
                 one_filesystem: ctx.cfg.one_filesystem,
                 ledger: ctx.cfg.skip_ledger,
             };
-            walk(&Direct, &ctx.rules, opts, &mut |e| {
+            walk(fs(), &ctx.rules, opts, &mut |e| {
                 match e {
                     WalkEvent::Entry { meta, decision, .. } => {
                         let (rule, hashed) = match decision {

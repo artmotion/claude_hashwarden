@@ -3,15 +3,17 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, FILETIME, GENERIC_READ, GetLastError, HANDLE, LUID,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NOT_ALL_ASSIGNED, FILETIME,
+    GENERIC_READ, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LUID, SetHandleInformation,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
-    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    SE_BACKUP_NAME, SE_CHANGE_NOTIFY_NAME, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrivileges,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -156,5 +158,113 @@ pub fn enable_backup_privilege() -> bool {
         }
         let _ = CloseHandle(token);
         ok
+    }
+}
+
+/// Pseudo handle of the current process, as a number (for tests).
+pub fn current_process() -> usize {
+    // SAFETY: returns a constant pseudo handle.
+    unsafe { GetCurrentProcess() as usize }
+}
+
+/// Duplicate an open file handle into another process; returns its value there.
+pub fn duplicate_into(f: &File, target: usize) -> io::Result<u64> {
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: valid source handle and process handles; `out` receives the new value.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            f.as_raw_handle(),
+            target as HANDLE,
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(out as usize as u64)
+    }
+}
+
+/// Take ownership of a handle value received from the broker or inherited.
+///
+/// # Safety
+/// The value must be a valid handle owned by nobody else in this process.
+pub unsafe fn file_from_handle(value: u64) -> File {
+    // SAFETY: guaranteed by the caller.
+    unsafe { File::from_raw_handle(value as usize as *mut core::ffi::c_void) }
+}
+
+/// Allow or forbid a handle to be inherited by child processes.
+pub fn set_inheritable(h: &OwnedHandle, inherit: bool) -> io::Result<()> {
+    // SAFETY: valid handle owned by the caller.
+    let ok = unsafe {
+        SetHandleInformation(
+            h.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            if inherit { HANDLE_FLAG_INHERIT } else { 0 },
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Remove every privilege from this process token except SeChangeNotify
+/// (needed for normal path traversal). Removal is permanent for the process.
+pub fn remove_all_privileges() -> io::Result<usize> {
+    // SAFETY: standard token query/adjust sequence on our own token; buffers sized by the API.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u8; len as usize + 64];
+        if GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+        ) == 0
+        {
+            let e = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let tp = buf.as_mut_ptr().cast::<TOKEN_PRIVILEGES>();
+        let count = (*tp).PrivilegeCount as usize;
+        let mut keep = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        LookupPrivilegeValueW(std::ptr::null(), SE_CHANGE_NOTIFY_NAME, &mut keep);
+        let first = std::ptr::addr_of_mut!((*tp).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+        let mut removed = 0;
+        for i in 0..count {
+            let p = &mut *first.add(i);
+            if p.Luid.LowPart == keep.LowPart && p.Luid.HighPart == keep.HighPart {
+                p.Attributes = SE_PRIVILEGE_ENABLED;
+            } else {
+                p.Attributes = SE_PRIVILEGE_REMOVED;
+                removed += 1;
+            }
+        }
+        let ok = AdjustTokenPrivileges(token, 0, tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        let e = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 { Err(e) } else { Ok(removed) }
     }
 }
