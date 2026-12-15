@@ -29,5 +29,4 @@ Known gaps / next:
 3. Two-process privilege split (privileged reader, unprivileged main).
 4. Parquet + DuckDB backend (plan section 6); streaming compare for 50M files (today compare loads runs into memory).
 5. Resumable runs (checkpoints), per-device reader pools, HDD ordering.
-6. Windows MSI installer, Task Scheduler example.
-7. Linux systemd unit + capabilities, macOS Full Disk Access check.
+6. Linux systemd unit + capabilities, macOS Full Disk Access check.
