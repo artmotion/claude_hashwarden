@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/artmotion/claude_hashwarden"
+rust-version = "1.85"
+
+[workspace.dependencies]
+hashwarden-core = { path = "crates/hashwarden-core" }
+hashwarden-os = { path = "crates/hashwarden-os" }
+hashwarden-store = { path = "crates/hashwarden-store" }
+hashwarden-report = { path = "crates/hashwarden-report" }
+digest = "0.11"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"
+ascon-hash = "0.4"
+skein = "0.2"
+k12 = "0.5"
+ripemd = "0.2"
+whirlpool = "0.11"
+groestl = "0.11"
+shabal = "0.5"
+fsb = "0.2"
+blake2 = "0.11"
+blake3 = "1.8"
+tiger = "0.3"
+gost94 = "0.11"
+streebog = "0.11"
+kupyna = "0.1"
+belt-hash = "0.2"
+sm3 = "0.5"
+jh = "0.2"
+crc32fast = "1.5"
+crc32c = "0.6"
+adler2 = "2.0"
+crc = "3.4"
+xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+globset = "0.4"
+thiserror = "2"
+hex = "0.4"
+crossbeam-channel = "0.5"
+rusqlite = { version = "0.44", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+libc = "0.2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security", "Win32_System_SystemInformation"] }
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

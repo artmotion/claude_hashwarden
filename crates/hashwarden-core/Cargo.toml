@@ -1,0 +1,47 @@
+[package]
+name = "hashwarden-core"
+description = "Core logic of Hashwarden: algorithms, read-once hashing, config and rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+digest.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+ascon-hash.workspace = true
+skein.workspace = true
+k12.workspace = true
+ripemd.workspace = true
+whirlpool.workspace = true
+groestl.workspace = true
+shabal.workspace = true
+fsb.workspace = true
+blake2.workspace = true
+blake3.workspace = true
+tiger.workspace = true
+gost94.workspace = true
+streebog.workspace = true
+kupyna.workspace = true
+belt-hash.workspace = true
+sm3.workspace = true
+jh.workspace = true
+crc32fast.workspace = true
+crc32c.workspace = true
+adler2.workspace = true
+crc.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
+toml.workspace = true
+globset.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "hashwarden-store"
+description = "Hashwarden storage backends (SQLite first, Parquet/DuckDB later)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hashwarden-core.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

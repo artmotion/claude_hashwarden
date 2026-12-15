@@ -1,0 +1,28 @@
+[package]
+name = "hashwarden"
+description = "File integrity monitor (Tripwire/AIDE-like) and duplicate finder: reads every file once, many hash algorithms in parallel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hashwarden"
+path = "src/main.rs"
+
+[dependencies]
+hashwarden-core.workspace = true
+hashwarden-os.workspace = true
+hashwarden-store.workspace = true
+hashwarden-report.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+crossbeam-channel.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
