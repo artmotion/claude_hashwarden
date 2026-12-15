@@ -18,9 +18,14 @@ Done:
 - CLI: config check | explain | dryrun, init, check [--quick], accept, compare, dupes, runs, skips, export, prune, algos, bench.
 - Tests: unit + property + end-to-end CLI tests; CI on Windows, Linux, macOS with coverage gate.
 
+Verified:
+- CI green on Windows and Linux (macOS job waits for a runner). Line coverage (cargo-llvm-cov): Linux 96.94 %, Windows 96.50 %; gate 90 % on both.
+- Real run on Linux /usr/lib (2.4 GB, 12,424 files, crc32 + sha256 + blake3): init 15.4 s cold cache, full check 1.8 s warm, quick check 0.3 s.
+- Release-mode single-core throughput (cloud VM, MB/s): crc32c 11033, xxh3 7696, blake3 5629, sha256 1130, k12 1002, sha512 573, sha3_256 383, sm3 342, whirlpool 185, streebog512 162, kupyna512 123, belt_hash 94, gost94 25, fsb512 10. GOST94 and FSB are very slow: avoid them in big lists.
+
 Known gaps / next:
-1. Verify on Windows (CI results, then a real run on Art's machine).
-2. Coverage numbers from CI; raise Windows gate to 90 %.
+1. Real run on Art's Windows machine (elevated), feedback.
+2. Windows MSI installer and Task Scheduler example.
 3. Two-process privilege split (privileged reader, unprivileged main).
 4. Parquet + DuckDB backend (plan section 6); streaming compare for 50M files (today compare loads runs into memory).
 5. Resumable runs (checkpoints), per-device reader pools, HDD ordering.

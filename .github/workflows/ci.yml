@@ -60,12 +60,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux is the gate (90 % lines). Windows is reported; its gate is
-          # switched on once the first Windows numbers are known.
+          # Gate: 90 % line coverage on both platforms.
           - os: ubuntu-latest
             gate: "--fail-under-lines 90"
           - os: windows-latest
-            gate: ""
+            gate: "--fail-under-lines 90"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -95,7 +94,6 @@ jobs:
   release-build:
     name: release build (Windows)
     runs-on: windows-latest
-    needs: [test]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
