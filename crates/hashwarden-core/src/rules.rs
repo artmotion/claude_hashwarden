@@ -12,7 +12,8 @@ use crate::algo::{self, AlgoInfo};
 use crate::config::{Check, Config};
 
 /// Why a path was not scanned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// Matched an `ignore.paths` entry.
     IgnorePath,

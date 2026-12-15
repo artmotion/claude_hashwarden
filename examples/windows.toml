@@ -1,0 +1,22 @@
+# Hashwarden example for Windows 11. Run elevated.
+priority = "background"
+keep_runs = 10
+
+[lists]
+basic  = ["crc32", "sha256"]
+strong = ["sha512_256", "blake3", "sm3"]
+
+[[rule]]
+path = 'C:\Users'
+list = "strong"
+
+[[rule]]
+path = 'C:\Windows\System32'
+list = "basic"
+
+[ignore]
+paths = ['C:\Windows\Temp']
+globs = ["*.tmp", "**/AppData/Local/Temp", "**/AppData/Local/Microsoft/Windows/INetCache", "**/node_modules"]
+
+[metadata_only]
+globs = ["*.log", "*.etl", "**/ntuser.dat*", "**/UsrClass.dat*"]

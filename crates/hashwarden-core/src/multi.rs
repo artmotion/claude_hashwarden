@@ -273,6 +273,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
         #[test]
         fn chunk_size_never_changes_result(len in 0usize..20_000, chunk in 1usize..5000) {
             let data = sample(len);

@@ -495,8 +495,12 @@ mod tests {
             detail: "/tmp".into(),
             count: 1,
         };
-        s.append_batch(id, &[rec("/a/x", 3, b"h1"), dir.clone()], &[skip.clone()])
-            .unwrap();
+        s.append_batch(
+            id,
+            &[rec("/a/x", 3, b"h1"), dir.clone()],
+            std::slice::from_ref(&skip),
+        )
+        .unwrap();
         s.finish_run(id, 9).unwrap();
 
         let run = s.run(id).unwrap();

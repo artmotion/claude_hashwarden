@@ -1,0 +1,27 @@
+# Hashwarden example for Linux servers.
+data_dir = "/var/lib/hashwarden"
+priority = "background"
+one_filesystem = true
+
+[lists]
+basic   = ["crc32", "sha256"]
+strong  = ["sha512_256", "blake3", "streebog256"]
+
+[[rule]]
+path = "/"
+list = "basic"
+
+[[rule]]
+path = "/etc"
+list = "strong"
+
+[[rule]]
+path = "/usr/bin"
+list = "strong"
+
+[ignore]
+paths = ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/mnt", "/media"]
+globs = ["*.tmp", "*.swp"]
+
+[metadata_only]
+paths = ["/var/log", "/var/cache", "/var/lib/hashwarden"]

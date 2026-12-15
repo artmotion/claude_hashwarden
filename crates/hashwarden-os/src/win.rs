@@ -45,7 +45,7 @@ pub fn file_info(path: &Path) -> Option<FileInfo> {
     // SAFETY: the handle is valid for the lifetime of `f`; the struct is plain data.
     unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) == 0 {
+        if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0 {
             return None;
         }
         Some(FileInfo {
@@ -72,12 +72,7 @@ pub fn open_for_hash(path: &Path) -> io::Result<(File, AtimeMode)> {
             };
             // SAFETY: valid handle, pointer to a live FILETIME, null for untouched times.
             let ok = unsafe {
-                SetFileTime(
-                    f.as_raw_handle() as HANDLE,
-                    std::ptr::null(),
-                    &keep,
-                    std::ptr::null(),
-                )
+                SetFileTime(f.as_raw_handle(), std::ptr::null(), &keep, std::ptr::null())
             };
             let mode = if ok != 0 {
                 AtimeMode::Preserved
@@ -154,7 +149,7 @@ pub fn enable_backup_privilege() -> bool {
                     != 0
                     && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
         }
-        CloseHandle(token);
+        let _ = CloseHandle(token);
         ok
     }
 }

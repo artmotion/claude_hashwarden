@@ -126,7 +126,7 @@ pub struct FileRecord {
 }
 
 /// One skip ledger entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SkipRecord {
     /// Skipped path (a pruned directory, a file, or the directory of counted glob skips).
     pub path: String,
