@@ -148,18 +148,18 @@ pub fn check(cfg: &Config) -> Report {
                 format!("rule path {} does not exist", r.path.display()),
             );
         }
-        if let Some(rs) = &rules {
-            if let crate::rules::Decision::Skip { reason, by } = rs.classify(&r.path) {
-                rep.push(
-                    Level::Warning,
-                    format!(
-                        "rule path {} is never scanned: covered by {} '{}'",
-                        r.path.display(),
-                        reason.as_str(),
-                        by
-                    ),
-                );
-            }
+        if let Some(rs) = &rules
+            && let crate::rules::Decision::Skip { reason, by } = rs.classify(&r.path)
+        {
+            rep.push(
+                Level::Warning,
+                format!(
+                    "rule path {} is never scanned: covered by {} '{}'",
+                    r.path.display(),
+                    reason.as_str(),
+                    by
+                ),
+            );
         }
     }
     for p in &cfg.ignore.paths {

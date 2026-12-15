@@ -108,7 +108,7 @@ mod tests {
     fn time_conversion() {
         assert_eq!(to_ns(UNIX_EPOCH), 0);
         assert_eq!(to_ns(UNIX_EPOCH + Duration::from_secs(2)), 2_000_000_000);
-        assert_eq!(to_ns(UNIX_EPOCH - Duration::from_nanos(5)), -5);
+        assert_eq!(to_ns(UNIX_EPOCH - Duration::from_micros(5)), -5000);
     }
 
     #[test]
