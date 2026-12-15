@@ -8,7 +8,8 @@ pub mod config;
 pub mod model;
 pub mod multi;
 pub mod rules;
+pub mod sortkey;
 pub mod validate;
 
 /// Version of the on-disk run format. Bump when stored data changes meaning.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;

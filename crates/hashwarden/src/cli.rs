@@ -1,6 +1,5 @@
 //! Command line interface.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,11 +10,12 @@ use hashwarden_core::config::{Check, Config, Priority};
 use hashwarden_core::model::{FileKind, FileRecord, RunMode};
 use hashwarden_core::rules::{Decision, RuleSet};
 use hashwarden_core::validate;
+use hashwarden_os::fs::{Direct, FsAccess};
 use hashwarden_os::walk::{WalkEvent, WalkOptions, walk};
-use hashwarden_report::compare::compare;
-use hashwarden_report::dupes::find_duplicates;
-use hashwarden_report::render::{self, CompareReport, Format};
-use hashwarden_store::{SqliteStore, Store};
+use hashwarden_report::compare::compare_streams;
+use hashwarden_report::dupes::find_duplicates_stream;
+use hashwarden_report::render::{self, CompareWriter, DupWriter, Format};
+use hashwarden_store::{RecordIter, SqliteStore, Store};
 
 use crate::scan::{ScanRequest, ScanStats, scan};
 
@@ -191,11 +191,16 @@ fn load(path: &Path) -> Result<Ctx> {
     })
 }
 
-fn open_store(cfg: &Config) -> Result<SqliteStore> {
+fn open_store(cfg: &Config) -> Result<Box<dyn Store>> {
     let dir = cfg.data_dir();
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("cannot create data_dir {}", dir.display()))?;
-    Ok(SqliteStore::open(&dir.join("hashwarden.db"))?)
+    Ok(Box::new(SqliteStore::open(&dir.join("hashwarden.db"))?))
+}
+
+/// Folder for temporary spill files (compare).
+fn spill_dir(cfg: &Config) -> PathBuf {
+    cfg.data_dir().join("tmp")
 }
 
 fn newest_finished(store: &dyn Store) -> Result<i64> {
@@ -219,11 +224,36 @@ fn checks_lookup(rules: &RuleSet) -> impl Fn(&str) -> Vec<Check> + '_ {
     }
 }
 
+/// Stream-compare two stored runs into a report writer. Returns the number of changes.
+fn write_compare(
+    ctx: &Ctx,
+    store: &dyn Store,
+    old: i64,
+    new: i64,
+    format: Format,
+    w: &mut dyn Write,
+) -> Result<u64> {
+    let mode = store.run(new)?.mode;
+    let skipped = store.skips(new)?;
+    let mut a = store.files_sorted(old)?;
+    let mut b = store.files_sorted(new)?;
+    let mut writer = CompareWriter::start(w, format, old, new, mode.as_str())?;
+    let stats = compare_streams(
+        &mut a,
+        &mut b,
+        &checks_lookup(&ctx.rules),
+        &spill_dir(&ctx.cfg),
+        &mut writer,
+    )?;
+    writer.finish(&stats, &skipped)?;
+    Ok(stats.total())
+}
+
 fn run_scan(
     ctx: &Ctx,
-    store: &mut SqliteStore,
+    store: &mut dyn Store,
     mode: RunMode,
-    reference: Option<&HashMap<String, FileRecord>>,
+    reference: Option<i64>,
     priority: Option<Priority>,
     err: &mut dyn Write,
 ) -> Result<ScanStats> {
@@ -243,16 +273,19 @@ fn run_scan(
     }
     let host = hashwarden_os::hostname();
     let threads = ctx.cfg.effective_threads(hashwarden_os::cpu_count());
+    let reference: Option<RecordIter> = reference.map(|id| store.files_sorted(id)).transpose()?;
+    let fs: &dyn FsAccess = &Direct;
     let req = ScanRequest {
         config: &ctx.cfg,
         rules: &ctx.rules,
+        fs,
         config_hash: &ctx.config_hash,
         mode,
         reference,
         host: &host,
         threads,
     };
-    let stats = scan(&req, store, &mut |s| {
+    let stats = scan(req, store, &mut |s| {
         let _ = writeln!(
             err,
             "  ... {} entries, {} hashed, {} carried, {} MB read",
@@ -308,15 +341,12 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
                     }
                 }
             }
-            writeln!(
-                out,
-                "{}",
-                match code {
-                    0 => "config OK",
-                    1 => "config usable, with warnings",
-                    _ => "config has errors",
-                }
-            )?;
+            let verdict = match code {
+                0 => "config OK",
+                1 => "config usable, with warnings",
+                _ => "config has errors",
+            };
+            writeln!(out, "{verdict}")?;
             Ok(code)
         }
         ConfigAction::Explain { paths } => {
@@ -366,29 +396,38 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
             let ctx = load(path)?;
             let mut per_rule: std::collections::BTreeMap<String, (u64, u64, u64)> =
                 Default::default();
-            let mut skips = Vec::new();
+            let mut skip_lines = 0u64;
+            let mut shown = Vec::new();
             let opts = WalkOptions {
                 one_filesystem: ctx.cfg.one_filesystem,
                 ledger: ctx.cfg.skip_ledger,
             };
-            walk(&ctx.rules, opts, &mut |e| match e {
-                WalkEvent::Entry { meta, decision, .. } => {
-                    let (rule, hashed) = match decision {
-                        Decision::Hash { rule } => (rule, true),
-                        Decision::MetadataOnly { rule, .. } => (rule, false),
-                        Decision::Skip { .. } => return,
-                    };
-                    let e = per_rule
-                        .entry(ctx.rules.rule(rule).path.display().to_string())
-                        .or_default();
-                    if meta.kind == Some(FileKind::File) && hashed {
-                        e.0 += 1;
-                        e.1 += meta.size;
-                    } else {
-                        e.2 += 1;
+            walk(&Direct, &ctx.rules, opts, &mut |e| {
+                match e {
+                    WalkEvent::Entry { meta, decision, .. } => {
+                        let (rule, hashed) = match decision {
+                            Decision::Hash { rule } => (rule, true),
+                            Decision::MetadataOnly { rule, .. } => (rule, false),
+                            Decision::Skip { .. } => return true,
+                        };
+                        let e = per_rule
+                            .entry(ctx.rules.rule(rule).path.display().to_string())
+                            .or_default();
+                        if meta.kind == Some(FileKind::File) && hashed {
+                            e.0 += 1;
+                            e.1 += meta.size;
+                        } else {
+                            e.2 += 1;
+                        }
+                    }
+                    WalkEvent::Skip(s) => {
+                        skip_lines += 1;
+                        if shown.len() < 50 {
+                            shown.push(s);
+                        }
                     }
                 }
-                WalkEvent::Skip(s) => skips.push(s),
+                true
             });
             writeln!(out, "Dry run (nothing was read):")?;
             for (rule, (files, bytes, other)) in &per_rule {
@@ -397,8 +436,8 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
                     "  {rule}: {files} files to hash, {bytes} bytes, {other} other entries"
                 )?;
             }
-            writeln!(out, "Skipped: {} ledger lines", skips.len())?;
-            for s in skips.iter().take(50) {
+            writeln!(out, "Skipped: {skip_lines} ledger lines")?;
+            for s in &shown {
                 let count = if s.count > 1 {
                     format!(" ({})", s.count)
                 } else {
@@ -406,25 +445,19 @@ fn cmd_config(path: &Path, action: &ConfigAction, out: &mut dyn Write) -> Result
                 };
                 writeln!(out, "  {} {}{}", s.reason.as_str(), s.path, count)?;
             }
-            if skips.len() > 50 {
-                writeln!(out, "  ... {} more", skips.len() - 50)?;
+            if skip_lines > shown.len() as u64 {
+                writeln!(out, "  ... {} more", skip_lines - shown.len() as u64)?;
             }
             Ok(0)
         }
     }
 }
 
-fn write_output(text: &str, output: Option<&Path>, out: &mut dyn Write) -> Result<()> {
-    match output {
-        Some(p) => {
-            std::fs::write(p, text).with_context(|| format!("cannot write {}", p.display()))?
-        }
-        None => out.write_all(text.as_bytes())?,
-    }
-    Ok(())
-}
-
-fn export(files: &[FileRecord], format: &str, out: &mut dyn Write) -> Result<()> {
+fn export(
+    files: &mut dyn Iterator<Item = hashwarden_store::Result<FileRecord>>,
+    format: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
     let algo = match format {
         "sha256sum" => Some("sha256"),
         "b3sum" => Some("blake3"),
@@ -436,6 +469,7 @@ fn export(files: &[FileRecord], format: &str, out: &mut dyn Write) -> Result<()>
         writeln!(out, "path,kind,size,mtime_ns,status,hashes")?;
     }
     for f in files {
+        let f = f?;
         match algo {
             Some(a) => {
                 if let Some(h) = f.hashes.get(a) {
@@ -502,6 +536,13 @@ fn bench(size_mb: usize, algos: Option<&str>, out: &mut dyn Write) -> Result<()>
     Ok(())
 }
 
+fn run_or_newest(store: &dyn Store, run: Option<i64>) -> Result<i64> {
+    match run {
+        Some(r) => Ok(r),
+        None => newest_finished(store),
+    }
+}
+
 /// Execute a parsed command line. Returns the process exit code.
 pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     let path = config_path(&cli);
@@ -539,7 +580,7 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
                     b.id
                 );
             }
-            let stats = run_scan(&ctx, &mut store, RunMode::Full, None, *priority, err)?;
+            let stats = run_scan(&ctx, store.as_mut(), RunMode::Full, None, *priority, err)?;
             store.set_baseline(stats.run_id)?;
             writeln!(out, "baseline created: run {}", stats.run_id)?;
             Ok(0)
@@ -554,7 +595,7 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
             let ctx = load(&path)?;
             let mut store = open_store(&ctx.cfg)?;
             let reference_id = match against {
-                Some(id) => *id,
+                Some(id) => store.run(*id)?.id,
                 None => {
                     store
                         .baseline()?
@@ -562,39 +603,48 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
                         .id
                 }
             };
-            let old = store.files(reference_id)?;
             let mode = if *quick {
                 RunMode::Quick
             } else {
                 RunMode::Full
             };
-            let reference: Option<HashMap<String, FileRecord>> =
-                quick.then(|| old.iter().map(|f| (f.path.clone(), f.clone())).collect());
-            let stats = run_scan(&ctx, &mut store, mode, reference.as_ref(), *priority, err)?;
-            let new = store.files(stats.run_id)?;
-            let changes = compare(&old, &new, &checks_lookup(&ctx.rules));
-            let skipped = store.skips(stats.run_id)?;
-            let report = CompareReport {
-                old_run: reference_id,
-                new_run: stats.run_id,
-                mode: mode.as_str(),
-                changes: &changes,
-                skipped: &skipped,
-            };
-            write_output(
-                &render::compare_report(&report, *format),
-                output.as_deref(),
-                out,
+            let stats = run_scan(
+                &ctx,
+                store.as_mut(),
+                mode,
+                quick.then_some(reference_id),
+                *priority,
+                err,
             )?;
-            Ok(if changes.is_empty() { 0 } else { 1 })
+            let changes = match output {
+                Some(p) => {
+                    let f = std::fs::File::create(p)
+                        .with_context(|| format!("cannot write {}", p.display()))?;
+                    let mut w = std::io::BufWriter::new(f);
+                    write_compare(
+                        &ctx,
+                        store.as_ref(),
+                        reference_id,
+                        stats.run_id,
+                        *format,
+                        &mut w,
+                    )?
+                }
+                None => write_compare(
+                    &ctx,
+                    store.as_ref(),
+                    reference_id,
+                    stats.run_id,
+                    *format,
+                    out,
+                )?,
+            };
+            Ok(if changes == 0 { 0 } else { 1 })
         }
         Command::Accept { run } => {
             let ctx = load(&path)?;
             let mut store = open_store(&ctx.cfg)?;
-            let id = match run {
-                Some(r) => *r,
-                None => newest_finished(&store)?,
-            };
+            let id = run_or_newest(store.as_ref(), *run)?;
             store.set_baseline(id)?;
             writeln!(out, "run {id} is now the baseline")?;
             Ok(0)
@@ -602,20 +652,8 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
         Command::Compare { old, new, format } => {
             let ctx = load(&path)?;
             let store = open_store(&ctx.cfg)?;
-            let a = store.files(*old)?;
-            let b = store.files(*new)?;
-            let changes = compare(&a, &b, &checks_lookup(&ctx.rules));
-            let skipped = store.skips(*new)?;
-            let mode = store.run(*new)?.mode;
-            let report = CompareReport {
-                old_run: *old,
-                new_run: *new,
-                mode: mode.as_str(),
-                changes: &changes,
-                skipped: &skipped,
-            };
-            out.write_all(render::compare_report(&report, *format).as_bytes())?;
-            Ok(if changes.is_empty() { 0 } else { 1 })
+            let changes = write_compare(&ctx, store.as_ref(), *old, *new, *format, out)?;
+            Ok(if changes == 0 { 0 } else { 1 })
         }
         Command::Dupes {
             runs,
@@ -625,16 +663,17 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
             let ctx = load(&path)?;
             let store = open_store(&ctx.cfg)?;
             let ids = if runs.is_empty() {
-                vec![newest_finished(&store)?]
+                vec![newest_finished(store.as_ref())?]
             } else {
                 runs.clone()
             };
-            let mut all = Vec::new();
-            for id in ids {
-                all.extend(store.files(id)?);
-            }
-            let report = find_duplicates(&all, parse_size(min_size)?);
-            out.write_all(render::dup_report(&report, *format).as_bytes())?;
+            let min = parse_size(min_size)?;
+            let mut candidates = store
+                .dupe_candidates(&ids, min)?
+                .map(|c| c.map(|c| (c.algo, c.record)));
+            let mut writer = DupWriter::start(out, *format)?;
+            let stats = find_duplicates_stream(&mut candidates, &mut writer)?;
+            writer.finish(&stats)?;
             Ok(0)
         }
         Command::Runs => {
@@ -646,10 +685,7 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
         Command::Skips { run } => {
             let ctx = load(&path)?;
             let store = open_store(&ctx.cfg)?;
-            let id = match run {
-                Some(r) => *r,
-                None => newest_finished(&store)?,
-            };
+            let id = run_or_newest(store.as_ref(), *run)?;
             for s in store.skips(id)? {
                 writeln!(
                     out,
@@ -665,11 +701,8 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
         Command::Export { run, format } => {
             let ctx = load(&path)?;
             let store = open_store(&ctx.cfg)?;
-            let id = match run {
-                Some(r) => *r,
-                None => newest_finished(&store)?,
-            };
-            export(&store.files(id)?, format, out)?;
+            let id = run_or_newest(store.as_ref(), *run)?;
+            export(&mut store.files_sorted(id)?, format, out)?;
             Ok(0)
         }
         Command::Prune => {

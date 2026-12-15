@@ -754,6 +754,18 @@ pub fn normalize_id(id: &str) -> String {
     id.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+/// Rank of an algorithm for picking the "strongest": unbroken cryptographic
+/// hashes first, then broken cryptographic ones, then checksums, unknown ids
+/// last; ties broken by output size.
+pub fn strength(id: &str) -> (u8, u32) {
+    match lookup(id) {
+        Some(a) if a.kind == Kind::Cryptographic && a.status != Status::Broken => (3, a.bits),
+        Some(a) if a.kind == Kind::Cryptographic => (2, a.bits),
+        Some(a) => (1, a.bits),
+        None => (0, 0),
+    }
+}
+
 /// Hash a byte slice with one algorithm (convenience for tests and tools).
 pub fn hash_bytes(id: &str, data: &[u8]) -> Option<Vec<u8>> {
     let mut h = lookup(id)?.hasher();
@@ -903,6 +915,14 @@ mod tests {
         for (id, msg, expected) in cases {
             assert_eq!(hx(id, msg), *expected, "vector mismatch for {id}");
         }
+    }
+
+    #[test]
+    fn strength_order() {
+        assert!(strength("sha256") > strength("md5"));
+        assert!(strength("md5") > strength("crc32"));
+        assert!(strength("sha512") > strength("sha256"));
+        assert_eq!(strength("nope"), (0, 0));
     }
 
     #[test]

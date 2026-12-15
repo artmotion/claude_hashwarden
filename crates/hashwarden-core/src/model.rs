@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 /// Type of a file system entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileKind {
     /// Regular file.
     File,
@@ -40,7 +41,7 @@ impl FileKind {
 
 /// Metadata of one entry. Times are nanoseconds since the Unix epoch (UTC).
 /// Fields an OS does not provide are `None`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileMeta {
     /// Entry type.
     pub kind: Option<FileKind>,
@@ -115,6 +116,8 @@ pub struct FileRecord {
     pub path: String,
     /// Raw path bytes (Unix bytes / UTF-16LE on Windows).
     pub path_raw: Vec<u8>,
+    /// Sort key, see [`crate::sortkey`]. Runs are stored and read in this order.
+    pub skey: Vec<u8>,
     /// Metadata.
     pub meta: FileMeta,
     /// Path of the governing rule.

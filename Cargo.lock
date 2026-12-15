@@ -589,14 +589,18 @@ version = "0.1.0"
 dependencies = [
  "hashwarden-core",
  "hex",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
 name = "hashwarden-store"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "hashwarden-core",
  "rusqlite",
  "tempfile",

@@ -1,10 +1,21 @@
 //! Duplicate detection from recorded runs (size + hashes, no re-reading).
+//!
+//! Input is a stream of `(grouping algorithm, record)` candidates ordered so
+//! that files with the same size and the same digest of the grouping
+//! algorithm are adjacent (the store sorts on disk). Only one bucket of
+//! actually identical files is in memory at a time, and every group goes to a
+//! sink as soon as it is complete.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::io;
 
-use hashwarden_core::algo::{self, Kind, Status};
 use hashwarden_core::model::{EntryStatus, FileKind, FileRecord};
 use serde::Serialize;
+
+use crate::{is_safe, strength};
+
+/// One candidate: grouping algorithm and record.
+pub type Candidate = (String, FileRecord);
 
 /// A group of files with identical content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,126 +45,209 @@ pub struct HardlinkGroup {
     pub paths: Vec<String>,
 }
 
-/// Duplicate report.
+/// Receives duplicate and hard link groups as they are found.
+pub trait DupSink {
+    /// A duplicate group.
+    fn group(&mut self, g: &DupGroup) -> io::Result<()>;
+    /// A hard link group (informational, not a duplicate).
+    fn hardlinks(&mut self, h: &HardlinkGroup) -> io::Result<()>;
+}
+
+/// Totals of a duplicate search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DupStats {
+    /// Duplicate groups.
+    pub groups: u64,
+    /// Hard link groups.
+    pub hardlink_groups: u64,
+    /// Bytes that could be freed.
+    pub total_wasted: u64,
+    /// Candidate files looked at.
+    pub candidates: u64,
+}
+
+/// In-memory collection (tests and small reports).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DupReport {
-    /// Duplicate groups, most wasted space first.
+    /// Duplicate groups in the order found (largest files first).
     pub groups: Vec<DupGroup>,
-    /// Hard link groups (not duplicates).
+    /// Hard link groups.
     pub hardlinks: Vec<HardlinkGroup>,
-    /// Number of empty files (never reported as duplicates).
-    pub empty_files: u64,
     /// Total bytes that could be freed.
     pub total_wasted: u64,
 }
 
-/// Rank an algorithm for grouping: unbroken crypto first, then by size.
-fn strength(id: &str) -> (u8, u32) {
-    match algo::lookup(id) {
-        Some(a) if a.kind == Kind::Cryptographic && a.status != Status::Broken => (3, a.bits),
-        Some(a) if a.kind == Kind::Cryptographic => (2, a.bits),
-        Some(a) => (1, a.bits),
-        None => (0, 0),
+impl DupSink for DupReport {
+    fn group(&mut self, g: &DupGroup) -> io::Result<()> {
+        self.total_wasted += g.wasted;
+        self.groups.push(g.clone());
+        Ok(())
+    }
+    fn hardlinks(&mut self, h: &HardlinkGroup) -> io::Result<()> {
+        self.hardlinks.push(h.clone());
+        Ok(())
     }
 }
 
-fn is_safe(algo_id: &str, equal_hashes: usize) -> bool {
-    let (rank, bits) = strength(algo_id);
-    (rank == 3 && bits >= 256) || equal_hashes >= 2
+/// True if a record can take part in duplicate detection.
+pub fn usable(r: &FileRecord) -> bool {
+    r.meta.kind == Some(FileKind::File)
+        && matches!(r.status, EntryStatus::Hashed | EntryStatus::Carried)
+        && !r.hashes.is_empty()
+        && r.meta.size > 0
 }
 
-/// Find duplicates among the given records (one or more runs, concatenated).
-pub fn find_duplicates(records: &[FileRecord], min_size: u64) -> DupReport {
-    let mut report = DupReport::default();
-    let mut by_size: BTreeMap<u64, Vec<&FileRecord>> = BTreeMap::new();
-    for r in records {
-        let usable = r.meta.kind == Some(FileKind::File)
-            && matches!(r.status, EntryStatus::Hashed | EntryStatus::Carried)
-            && !r.hashes.is_empty();
-        if !usable {
-            continue;
-        }
-        if r.meta.size == 0 {
-            report.empty_files += 1;
-        } else if r.meta.size >= min_size.max(1) {
-            by_size.entry(r.meta.size).or_default().push(r);
+/// Handle one bucket: files of equal size whose `algo` digests are equal.
+fn process_bucket(
+    algo: &str,
+    members: Vec<FileRecord>,
+    stats: &mut DupStats,
+    sink: &mut dyn DupSink,
+) -> io::Result<()> {
+    if members.len() < 2 {
+        return Ok(());
+    }
+    let size = members[0].meta.size;
+    // Collapse hard links: same device + file id = same data.
+    let mut identity: BTreeMap<(u64, u64), Vec<FileRecord>> = BTreeMap::new();
+    let mut files: Vec<FileRecord> = Vec::new();
+    for m in members {
+        match (m.meta.device, m.meta.file_id, m.meta.nlink) {
+            (Some(d), Some(i), Some(n)) if n > 1 => identity.entry((d, i)).or_default().push(m),
+            _ => files.push(m),
         }
     }
-    for (size, members) in by_size {
-        if members.len() < 2 {
+    for (_, mut group) in identity {
+        if group.len() > 1 {
+            let mut paths: Vec<String> = group.iter().map(|r| r.path.clone()).collect();
+            paths.sort();
+            stats.hardlink_groups += 1;
+            sink.hardlinks(&HardlinkGroup { size, paths })?;
+        }
+        files.push(group.swap_remove(0));
+    }
+    if files.len() < 2 {
+        return Ok(());
+    }
+    // How many algorithms present in all files agree (for the safety rating).
+    let equal = files[0]
+        .hashes
+        .iter()
+        .filter(|(k, v)| files.iter().all(|f| f.hashes.get(*k) == Some(*v)))
+        .count();
+    files.sort_by(|a, b| {
+        a.meta
+            .mtime_ns
+            .unwrap_or(i64::MAX)
+            .cmp(&b.meta.mtime_ns.unwrap_or(i64::MAX))
+            .then(a.path.len().cmp(&b.path.len()))
+            .then(a.path.cmp(&b.path))
+    });
+    let digest = hex::encode(&files[0].hashes[algo]);
+    let mut paths = files.into_iter().map(|f| f.path);
+    let keep = paths.next().expect("two or more files");
+    let mut copies: Vec<String> = paths.collect();
+    copies.sort();
+    let wasted = size * copies.len() as u64;
+    stats.groups += 1;
+    stats.total_wasted += wasted;
+    sink.group(&DupGroup {
+        size,
+        algo: algo.to_string(),
+        digest,
+        keep,
+        copies,
+        wasted,
+        safe: is_safe(algo, equal),
+    })
+}
+
+/// Find duplicates in a candidate stream (see module docs for the order).
+/// Records that are not [`usable`] or lack the grouping digest are skipped.
+pub fn find_duplicates_stream<E: std::fmt::Display>(
+    candidates: &mut dyn Iterator<Item = Result<Candidate, E>>,
+    sink: &mut dyn DupSink,
+) -> io::Result<DupStats> {
+    let mut stats = DupStats::default();
+    let mut key: Option<(u64, String, Vec<u8>)> = None;
+    let mut bucket: Vec<FileRecord> = Vec::new();
+    for item in candidates {
+        let (algo, mut r) = item.map_err(|e| io::Error::other(e.to_string()))?;
+        if !usable(&r) {
             continue;
         }
-        // Collapse hard links: same device + file id = same data.
-        let mut identity: BTreeMap<(u64, u64), Vec<&FileRecord>> = BTreeMap::new();
-        let mut singles: Vec<&FileRecord> = Vec::new();
-        for m in &members {
-            match (m.meta.device, m.meta.file_id, m.meta.nlink) {
-                (Some(d), Some(i), Some(n)) if n > 1 => identity.entry((d, i)).or_default().push(m),
-                _ => singles.push(m),
-            }
-        }
-        let mut reps: Vec<&FileRecord> = singles;
-        for (_, group) in identity {
-            if group.len() > 1 {
-                let mut paths: Vec<String> = group.iter().map(|r| r.path.clone()).collect();
-                paths.sort();
-                report.hardlinks.push(HardlinkGroup { size, paths });
-            }
-            reps.push(group[0]);
-        }
-        // Algorithms present in every candidate of this size.
-        let mut common: Vec<&String> = reps[0]
-            .hashes
-            .keys()
-            .filter(|k| reps.iter().all(|r| r.hashes.contains_key(*k)))
-            .collect();
-        common.sort_by_key(|k| std::cmp::Reverse(strength(k)));
-        let Some(best) = common.first().copied() else {
+        let Some(digest) = r.hashes.get(&algo).cloned() else {
             continue;
         };
-        let mut buckets: HashMap<&[u8], Vec<&FileRecord>> = HashMap::new();
-        for r in &reps {
-            buckets
-                .entry(r.hashes[best].as_slice())
-                .or_default()
-                .push(r);
-        }
-        for (digest, mut files) in buckets {
-            if files.len() < 2 {
-                continue;
+        stats.candidates += 1;
+        // Only what the report needs stays in memory.
+        r.path_raw = Vec::new();
+        r.skey = Vec::new();
+        r.rule = String::new();
+        let k = (r.meta.size, algo, digest);
+        if key.as_ref() != Some(&k) {
+            if let Some((_, a, _)) = key.take() {
+                process_bucket(&a, std::mem::take(&mut bucket), &mut stats, sink)?;
             }
-            // Count how many common algorithms agree across the whole bucket.
-            let equal = common
-                .iter()
-                .filter(|k| files.iter().all(|f| f.hashes[**k] == files[0].hashes[**k]))
-                .count();
-            files.sort_by(|a, b| {
-                a.meta
-                    .mtime_ns
-                    .unwrap_or(i64::MAX)
-                    .cmp(&b.meta.mtime_ns.unwrap_or(i64::MAX))
-                    .then(a.path.len().cmp(&b.path.len()))
-                    .then(a.path.cmp(&b.path))
-            });
-            let keep = files[0].path.clone();
-            let mut copies: Vec<String> = files[1..].iter().map(|f| f.path.clone()).collect();
-            copies.sort();
-            let wasted = size * copies.len() as u64;
-            report.total_wasted += wasted;
-            report.groups.push(DupGroup {
-                size,
-                algo: best.clone(),
-                digest: hex::encode(digest),
-                keep,
-                copies,
-                wasted,
-                safe: is_safe(best, equal),
-            });
+            key = Some(k);
+        }
+        bucket.push(r);
+    }
+    if let Some((_, a, _)) = key {
+        process_bucket(&a, bucket, &mut stats, sink)?;
+    }
+    Ok(stats)
+}
+
+/// Prepare in-memory records the way a store does: keep sizes that occur at
+/// least twice, pick per size the strongest algorithm all files have, and sort
+/// by size (descending), digest and sort key.
+pub fn candidates_from_records(records: &[FileRecord], min_size: u64) -> Vec<Candidate> {
+    let usable: Vec<&FileRecord> = records
+        .iter()
+        .filter(|r| usable(r) && r.meta.size >= min_size)
+        .collect();
+    let mut by_size: BTreeMap<u64, Vec<&FileRecord>> = BTreeMap::new();
+    for r in usable {
+        by_size.entry(r.meta.size).or_default().push(r);
+    }
+    let mut out: Vec<(Vec<u8>, Vec<u8>, Candidate)> = Vec::new();
+    for (_, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        let best = group[0]
+            .hashes
+            .keys()
+            .filter(|k| group.iter().all(|r| r.hashes.contains_key(*k)))
+            .max_by_key(|k| strength(k));
+        let Some(best) = best.cloned() else { continue };
+        for r in group {
+            out.push((
+                r.hashes[&best].clone(),
+                r.skey.clone(),
+                (best.clone(), r.clone()),
+            ));
         }
     }
-    report
-        .groups
-        .sort_by(|a, b| b.wasted.cmp(&a.wasted).then(a.keep.cmp(&b.keep)));
+    out.sort_by(|a, b| {
+        b.2.1
+            .meta
+            .size
+            .cmp(&a.2.1.meta.size)
+            .then(a.0.cmp(&b.0))
+            .then(a.1.cmp(&b.1))
+    });
+    out.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// Convenience for in-memory records: prepare candidates and collect the result.
+pub fn find_duplicates(records: &[FileRecord], min_size: u64) -> DupReport {
+    let mut report = DupReport::default();
+    let mut it = candidates_from_records(records, min_size)
+        .into_iter()
+        .map(Ok::<_, String>);
+    find_duplicates_stream(&mut it, &mut report).expect("in-memory sink");
     report
 }
 
@@ -166,6 +260,7 @@ mod tests {
         FileRecord {
             path: path.into(),
             path_raw: vec![],
+            skey: hashwarden_core::sortkey::sort_key(std::path::Path::new(path)),
             meta: FileMeta {
                 kind: Some(FileKind::File),
                 size,
@@ -201,7 +296,6 @@ mod tests {
         assert_eq!(g.wasted, 200);
         assert!(g.safe);
         assert_eq!(g.digest, hex::encode(b"A"));
-        assert_eq!(r.empty_files, 2);
         assert_eq!(r.total_wasted, 200);
     }
 
@@ -230,7 +324,7 @@ mod tests {
             r.meta.nlink = Some(2);
         }
         let c = f("/c", 9, 1, &[("sha256", b"H")]);
-        let r = find_duplicates(&[a, b, c], 0);
+        let r = find_duplicates(&[a.clone(), b.clone(), c], 0);
         assert_eq!(
             r.hardlinks,
             vec![HardlinkGroup {
@@ -240,6 +334,10 @@ mod tests {
         );
         assert_eq!(r.groups.len(), 1);
         assert_eq!(r.groups[0].copies.len(), 1);
+        // Only hard links: no duplicate group.
+        let r = find_duplicates(&[a, b], 0);
+        assert!(r.groups.is_empty());
+        assert_eq!(r.hardlinks.len(), 1);
     }
 
     #[test]
@@ -260,5 +358,20 @@ mod tests {
         assert_eq!(r.groups.len(), 1);
         assert_eq!(r.groups[0].algo, "unknown_algo");
         assert!(!r.groups[0].safe);
+    }
+
+    #[test]
+    fn stream_errors_propagate_and_missing_digests_are_skipped() {
+        let mut it = vec![Err::<Candidate, String>("bad".into())].into_iter();
+        let mut rep = DupReport::default();
+        assert!(find_duplicates_stream(&mut it, &mut rep).is_err());
+        let a = f("/a", 5, 1, &[("sha256", b"1")]);
+        let mut it = vec![
+            Ok::<_, String>(("blake3".to_string(), a.clone())),
+            Ok(("blake3".to_string(), a)),
+        ]
+        .into_iter();
+        let stats = find_duplicates_stream(&mut it, &mut rep).unwrap();
+        assert_eq!(stats.candidates, 0);
     }
 }

@@ -11,6 +11,7 @@ rust-version.workspace = true
 hashwarden-core.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+crossbeam-channel.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

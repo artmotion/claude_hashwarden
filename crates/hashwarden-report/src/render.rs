@@ -1,10 +1,12 @@
-//! Render reports as plain text, Markdown or JSON.
+//! Render reports as plain text, Markdown or JSON, streaming: every change or
+//! duplicate group is written as soon as it is found, the summary at the end.
+
+use std::io::{self, Write};
 
 use hashwarden_core::model::{RunInfo, SkipRecord};
-use serde::Serialize;
 
-use crate::compare::{Change, ChangeKind, summary};
-use crate::dupes::DupReport;
+use crate::compare::{Change, ChangeKind, ChangeSink, CompareStats};
+use crate::dupes::{DupGroup, DupSink, DupStats, HardlinkGroup};
 
 /// Output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,21 +29,6 @@ impl std::str::FromStr for Format {
             other => Err(format!("unknown format '{other}' (use text, md or json)")),
         }
     }
-}
-
-/// Everything a check/compare report shows.
-#[derive(Debug, Clone, Serialize)]
-pub struct CompareReport<'a> {
-    /// Reference run.
-    pub old_run: i64,
-    /// New run.
-    pub new_run: i64,
-    /// Mode of the new run (`full` / `quick`).
-    pub mode: &'a str,
-    /// Changes.
-    pub changes: &'a [Change],
-    /// Skip ledger of the new run.
-    pub skipped: &'a [SkipRecord],
 }
 
 fn kind_label(k: &ChangeKind) -> String {
@@ -70,79 +57,135 @@ fn skip_line(s: &SkipRecord) -> String {
     format!("{} {}{}{}", s.reason.as_str(), s.path, detail, count)
 }
 
-/// Render a compare report.
-pub fn compare_report(r: &CompareReport<'_>, fmt: Format) -> String {
-    if fmt == Format::Json {
-        return serde_json::to_string_pretty(r).expect("serialisable");
+fn json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).expect("serialisable")
+}
+
+/// Streaming writer for compare / check reports.
+pub struct CompareWriter<'w> {
+    w: &'w mut dyn Write,
+    fmt: Format,
+    any: bool,
+}
+
+impl<'w> CompareWriter<'w> {
+    /// Write the header.
+    pub fn start(
+        w: &'w mut dyn Write,
+        fmt: Format,
+        old_run: i64,
+        new_run: i64,
+        mode: &str,
+    ) -> io::Result<Self> {
+        match fmt {
+            Format::Json => write!(
+                w,
+                "{{\"old_run\":{old_run},\"new_run\":{new_run},\"mode\":{},\"changes\":[",
+                json(&mode)
+            )?,
+            Format::Markdown => writeln!(
+                w,
+                "# Hashwarden report: run {new_run} vs run {old_run} ({mode})\n"
+            )?,
+            Format::Text => writeln!(
+                w,
+                "Hashwarden report: run {new_run} vs run {old_run} ({mode})"
+            )?,
+        }
+        if mode == "quick" && fmt != Format::Json {
+            writeln!(w, "Note: quick check, unchanged files were not re-read.")?;
+        }
+        Ok(CompareWriter { w, fmt, any: false })
     }
-    let md = fmt == Format::Markdown;
-    let mut out = String::new();
-    let counts = summary(r.changes);
-    let total: usize = counts.values().sum();
-    if md {
-        out.push_str(&format!(
-            "# Hashwarden report: run {} vs run {} ({})\n\n",
-            r.new_run, r.old_run, r.mode
-        ));
-    } else {
-        out.push_str(&format!(
-            "Hashwarden report: run {} vs run {} ({})\n",
-            r.new_run, r.old_run, r.mode
-        ));
+
+    /// Write the summary and the skip ledger.
+    pub fn finish(self, stats: &CompareStats, skipped: &[SkipRecord]) -> io::Result<()> {
+        let total = stats.total();
+        let parts: Vec<String> = stats
+            .counts
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        match self.fmt {
+            Format::Json => {
+                let mut summary = serde_json::Map::new();
+                summary.insert("total".into(), total.into());
+                for (k, v) in &stats.counts {
+                    summary.insert((*k).into(), (*v).into());
+                }
+                write!(
+                    self.w,
+                    "],\"summary\":{},\"skipped\":{}}}",
+                    json(&summary),
+                    json(&skipped)
+                )?;
+                writeln!(self.w)?;
+            }
+            Format::Markdown | Format::Text => {
+                let md = self.fmt == Format::Markdown;
+                if md {
+                    writeln!(self.w, "\n## Summary\n")?;
+                } else {
+                    writeln!(self.w)?;
+                }
+                if total == 0 {
+                    writeln!(self.w, "No changes.")?;
+                } else {
+                    writeln!(self.w, "{total} changes ({})", parts.join(", "))?;
+                }
+                if !skipped.is_empty() {
+                    writeln!(
+                        self.w,
+                        "{}",
+                        if md { "\n## Skipped\n" } else { "\nSkipped:" }
+                    )?;
+                    for s in skipped {
+                        writeln!(self.w, "{}{}", if md { "- " } else { "  " }, skip_line(s))?;
+                    }
+                }
+            }
+        }
+        self.w.flush()
     }
-    if total == 0 {
-        out.push_str("No changes.\n");
-    } else {
-        let parts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}: {v}")).collect();
-        out.push_str(&format!("{total} changes ({})\n", parts.join(", ")));
-    }
-    if r.mode == "quick" {
-        out.push_str("Note: quick check, unchanged files were not re-read.\n");
-    }
-    if total > 0 {
-        out.push_str(if md {
-            "\n## Changes\n\n"
+}
+
+impl ChangeSink for CompareWriter<'_> {
+    fn change(&mut self, c: &Change) -> io::Result<()> {
+        let first = !self.any;
+        self.any = true;
+        let details = if c.details.is_empty() {
+            String::new()
         } else {
-            "\nChanges:\n"
-        });
-        for c in r.changes {
-            let details = if c.details.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", c.details.join("; "))
-            };
-            if md {
-                out.push_str(&format!(
-                    "- **{}** `{}`{}\n",
+            format!(" ({})", c.details.join("; "))
+        };
+        match self.fmt {
+            Format::Json => write!(self.w, "{}{}", if first { "" } else { "," }, json(c)),
+            Format::Markdown => {
+                if first {
+                    writeln!(self.w, "## Changes\n")?;
+                }
+                writeln!(
+                    self.w,
+                    "- **{}** `{}`{}",
                     kind_label(&c.kind),
                     c.path,
                     details
-                ));
-            } else {
-                out.push_str(&format!(
-                    "  {:<12} {}{}\n",
+                )
+            }
+            Format::Text => {
+                if first {
+                    writeln!(self.w, "\nChanges:")?;
+                }
+                writeln!(
+                    self.w,
+                    "  {:<12} {}{}",
                     kind_label(&c.kind),
                     c.path,
                     details
-                ));
+                )
             }
         }
     }
-    if !r.skipped.is_empty() {
-        out.push_str(if md {
-            "\n## Skipped\n\n"
-        } else {
-            "\nSkipped:\n"
-        });
-        for s in r.skipped {
-            out.push_str(&format!(
-                "{}{}\n",
-                if md { "- " } else { "  " },
-                skip_line(s)
-            ));
-        }
-    }
-    out
 }
 
 fn human(bytes: u64) -> String {
@@ -160,64 +203,119 @@ fn human(bytes: u64) -> String {
     }
 }
 
-/// Render a duplicate report.
-pub fn dup_report(r: &DupReport, fmt: Format) -> String {
-    if fmt == Format::Json {
-        return serde_json::to_string_pretty(r).expect("serialisable");
+/// Hard link groups kept for the JSON report (more are only counted).
+const MAX_JSON_HARDLINKS: usize = 100_000;
+
+/// Streaming writer for duplicate reports (largest files first).
+pub struct DupWriter<'w> {
+    w: &'w mut dyn Write,
+    fmt: Format,
+    any: bool,
+    hardlinks: Vec<HardlinkGroup>,
+}
+
+impl<'w> DupWriter<'w> {
+    /// Write the header.
+    pub fn start(w: &'w mut dyn Write, fmt: Format) -> io::Result<Self> {
+        match fmt {
+            Format::Json => write!(w, "{{\"groups\":[")?,
+            Format::Markdown => writeln!(w, "# Hashwarden duplicates (largest files first)")?,
+            Format::Text => writeln!(w, "Hashwarden duplicates (largest files first)")?,
+        }
+        Ok(DupWriter {
+            w,
+            fmt,
+            any: false,
+            hardlinks: Vec::new(),
+        })
     }
-    let md = fmt == Format::Markdown;
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{}{} duplicate groups, {} could be freed ({} empty files ignored)\n",
-        if md {
-            "# Hashwarden duplicates\n\n"
-        } else {
-            ""
-        },
-        r.groups.len(),
-        human(r.total_wasted),
-        r.empty_files
-    ));
-    for g in &r.groups {
+
+    /// Write the summary.
+    pub fn finish(self, stats: &DupStats) -> io::Result<()> {
+        match self.fmt {
+            Format::Json => {
+                write!(
+                    self.w,
+                    "],\"hardlinks\":{},\"summary\":{}}}",
+                    json(&self.hardlinks),
+                    json(stats)
+                )?;
+                writeln!(self.w)?;
+            }
+            Format::Markdown | Format::Text => {
+                let md = self.fmt == Format::Markdown;
+                writeln!(
+                    self.w,
+                    "{}{} duplicate groups, {} could be freed ({} candidate files checked)",
+                    if md { "\n## Summary\n\n" } else { "\n" },
+                    stats.groups,
+                    human(stats.total_wasted),
+                    stats.candidates
+                )?;
+                if stats.hardlink_groups > 0 {
+                    writeln!(
+                        self.w,
+                        "{} hard link groups (already share data, not duplicates)",
+                        stats.hardlink_groups
+                    )?;
+                }
+            }
+        }
+        self.w.flush()
+    }
+}
+
+impl DupSink for DupWriter<'_> {
+    fn group(&mut self, g: &DupGroup) -> io::Result<()> {
+        let first = !self.any;
+        self.any = true;
         let safety = if g.safe {
             "safe"
         } else {
             "UNSAFE: verify byte by byte"
         };
-        if md {
-            out.push_str(&format!(
-                "\n## {} x {} ({}, {})\n\n- keep `{}`\n",
-                g.copies.len() + 1,
-                human(g.size),
-                g.algo,
-                safety,
-                g.keep
-            ));
-            for c in &g.copies {
-                out.push_str(&format!("- copy `{c}`\n"));
+        match self.fmt {
+            Format::Json => write!(self.w, "{}{}", if first { "" } else { "," }, json(g)),
+            Format::Markdown => {
+                writeln!(
+                    self.w,
+                    "\n## {} x {} ({}, {})\n\n- keep `{}`",
+                    g.copies.len() + 1,
+                    human(g.size),
+                    g.algo,
+                    safety,
+                    g.keep
+                )?;
+                for c in &g.copies {
+                    writeln!(self.w, "- copy `{c}`")?;
+                }
+                Ok(())
             }
-        } else {
-            out.push_str(&format!(
-                "\n{} x {} [{} {}] {}\n  keep {}\n",
-                g.copies.len() + 1,
-                human(g.size),
-                g.algo,
-                &g.digest[..g.digest.len().min(16)],
-                safety,
-                g.keep
-            ));
-            for c in &g.copies {
-                out.push_str(&format!("  copy {c}\n"));
+            Format::Text => {
+                writeln!(
+                    self.w,
+                    "\n{} x {} [{} {}] {}\n  keep {}",
+                    g.copies.len() + 1,
+                    human(g.size),
+                    g.algo,
+                    &g.digest[..g.digest.len().min(16)],
+                    safety,
+                    g.keep
+                )?;
+                for c in &g.copies {
+                    writeln!(self.w, "  copy {c}")?;
+                }
+                Ok(())
             }
         }
     }
-    if !r.hardlinks.is_empty() {
-        out.push_str(&format!(
-            "\n{} hard link groups (already share data, not duplicates)\n",
-            r.hardlinks.len()
-        ));
+
+    fn hardlinks(&mut self, h: &HardlinkGroup) -> io::Result<()> {
+        if self.fmt == Format::Json && self.hardlinks.len() < MAX_JSON_HARDLINKS {
+            self.hardlinks.push(h.clone());
+        }
+        Ok(())
     }
-    out
 }
 
 /// Render the list of runs.
@@ -246,7 +344,6 @@ pub fn runs_table(runs: &[RunInfo]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dupes::{DupGroup, HardlinkGroup};
     use hashwarden_core::model::RunMode;
     use hashwarden_core::rules::SkipReason;
 
@@ -313,73 +410,96 @@ mod tests {
         ]
     }
 
+    fn render(fmt: Format, mode: &str, ch: &[Change], sk: &[SkipRecord]) -> String {
+        let mut out = Vec::new();
+        let mut w = CompareWriter::start(&mut out, fmt, 1, 2, mode).unwrap();
+        let mut stats = CompareStats::default();
+        for c in ch {
+            w.change(c).unwrap();
+            *stats.counts.entry(c.kind.name()).or_default() += 1;
+        }
+        w.finish(&stats, sk).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn text_markdown_json() {
         let ch = changes();
         let sk = skips();
-        let r = CompareReport {
-            old_run: 1,
-            new_run: 2,
-            mode: "quick",
-            changes: &ch,
-            skipped: &sk,
-        };
-        let t = compare_report(&r, Format::Text);
+        let t = render(Format::Text, "quick", &ch, &sk);
         assert!(t.contains("7 changes"));
         assert!(t.contains("MOVED from /c"));
         assert!(t.contains("quick check"));
         assert!(t.contains("ignore_glob /x [*.tmp] (4 entries)"));
         assert!(t.contains("locked /y\n"));
-        let m = compare_report(&r, Format::Markdown);
-        assert!(m.starts_with("# Hashwarden report"));
-        assert!(m.contains("- **CONTENT** `/a` (sha256 differs)"));
-        let j = compare_report(&r, Format::Json);
-        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-        assert_eq!(v["changes"][1]["type"], "moved");
-        assert_eq!(v["changes"][1]["from"], "/c");
         for k in ["NEW", "REMOVED", "META", "UNSTABLE", "UNVERIFIABLE"] {
             assert!(t.contains(k), "{k}");
         }
+        let m = render(Format::Markdown, "full", &ch, &sk);
+        assert!(m.starts_with("# Hashwarden report"));
+        assert!(m.contains("- **CONTENT** `/a` (sha256 differs)"));
+        assert!(m.contains("## Skipped"));
+        let j = render(Format::Json, "quick", &ch, &sk);
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["changes"][1]["type"], "moved");
+        assert_eq!(v["changes"][1]["from"], "/c");
+        assert_eq!(v["summary"]["total"], 7);
+        assert_eq!(v["skipped"][1]["reason"], "ignore_glob");
     }
 
     #[test]
     fn empty_report() {
-        let r = CompareReport {
-            old_run: 1,
-            new_run: 1,
-            mode: "full",
-            changes: &[],
-            skipped: &[],
-        };
-        assert!(compare_report(&r, Format::Text).contains("No changes."));
+        assert!(render(Format::Text, "full", &[], &[]).contains("No changes."));
+        let v: serde_json::Value =
+            serde_json::from_str(&render(Format::Json, "full", &[], &[])).unwrap();
+        assert_eq!(v["summary"]["total"], 0);
+        assert_eq!(v["changes"].as_array().unwrap().len(), 0);
     }
 
     #[test]
     fn dup_rendering() {
-        let rep = DupReport {
-            groups: vec![DupGroup {
-                size: 3 * 1024 * 1024,
-                algo: "sha256".into(),
-                digest: "ab".repeat(32),
-                keep: "/k".into(),
-                copies: vec!["/c".into()],
-                wasted: 3 * 1024 * 1024,
-                safe: false,
-            }],
-            hardlinks: vec![HardlinkGroup {
-                size: 1,
-                paths: vec!["/h1".into(), "/h2".into()],
-            }],
-            empty_files: 2,
-            total_wasted: 3 * 1024 * 1024,
+        let g = DupGroup {
+            size: 3 * 1024 * 1024,
+            algo: "sha256".into(),
+            digest: "ab".repeat(32),
+            keep: "/k".into(),
+            copies: vec!["/c".into()],
+            wasted: 3 * 1024 * 1024,
+            safe: false,
         };
-        let t = dup_report(&rep, Format::Text);
-        assert!(t.contains("3.0 MiB could be freed"));
-        assert!(t.contains("UNSAFE"));
-        assert!(t.contains("1 hard link groups"));
-        let m = dup_report(&rep, Format::Markdown);
-        assert!(m.contains("- copy `/c`"));
-        assert!(dup_report(&rep, Format::Json).contains("\"total_wasted\""));
+        let h = HardlinkGroup {
+            size: 1,
+            paths: vec!["/h1".into(), "/h2".into()],
+        };
+        let stats = DupStats {
+            groups: 2,
+            hardlink_groups: 1,
+            total_wasted: 6 * 1024 * 1024,
+            candidates: 9,
+        };
+        for fmt in [Format::Text, Format::Markdown, Format::Json] {
+            let mut out = Vec::new();
+            let mut w = DupWriter::start(&mut out, fmt).unwrap();
+            w.group(&g).unwrap();
+            w.hardlinks(&h).unwrap();
+            w.group(&g).unwrap();
+            w.finish(&stats).unwrap();
+            let s = String::from_utf8(out).unwrap();
+            match fmt {
+                Format::Text => {
+                    assert!(s.contains("6.0 MiB could be freed"));
+                    assert!(s.contains("UNSAFE"));
+                    assert!(s.contains("1 hard link groups"));
+                }
+                Format::Markdown => assert!(s.contains("- copy `/c`")),
+                Format::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+                    assert_eq!(v["groups"].as_array().unwrap().len(), 2);
+                    assert_eq!(v["hardlinks"][0]["paths"][1], "/h2");
+                    assert_eq!(v["summary"]["total_wasted"], 6 * 1024 * 1024);
+                }
+            }
+        }
         assert_eq!(human(10), "10 B");
         assert_eq!(human(2048), "2.0 KiB");
     }

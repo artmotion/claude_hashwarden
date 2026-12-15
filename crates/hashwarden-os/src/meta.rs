@@ -75,10 +75,37 @@ fn platform(path: &Path, md: &Metadata, m: &mut FileMeta) {
     }
 }
 
+/// Metadata of an already opened regular file, taken from the handle
+/// (no path lookup, so it describes exactly the file that was read).
+pub fn collect_open(file: &std::fs::File) -> std::io::Result<FileMeta> {
+    let md = file.metadata()?;
+    let mut m = FileMeta {
+        kind: Some(kind_of(&md)),
+        size: md.len(),
+        mtime_ns: md.modified().ok().map(to_ns),
+        atime_ns: md.accessed().ok().map(to_ns),
+        btime_ns: md.created().ok().map(to_ns),
+        ..FileMeta::default()
+    };
+    #[cfg(unix)]
+    platform(Path::new(""), &md, &mut m);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.attributes = Some(md.file_attributes());
+        if let Some(info) = crate::win::handle_info(file) {
+            m.file_id = Some(info.file_id);
+            m.device = Some(info.volume_serial);
+            m.nlink = Some(info.links);
+        }
+    }
+    Ok(m)
+}
+
 #[cfg(not(any(unix, windows)))]
 fn platform(_path: &Path, _md: &Metadata, _m: &mut FileMeta) {}
 
-/// Raw path bytes for storage: Unix bytes, UTF-16LE on Windows.
+/// Raw path bytes for storage and IPC: Unix bytes, UTF-16LE on Windows.
 pub fn raw_path(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -96,6 +123,28 @@ pub fn raw_path(path: &Path) -> Vec<u8> {
     #[cfg(not(any(unix, windows)))]
     {
         path.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+/// Inverse of [`raw_path`].
+pub fn path_from_raw(raw: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned())
     }
 }
 
@@ -143,8 +192,24 @@ mod tests {
     }
 
     #[test]
+    fn open_metadata_matches_path_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.bin");
+        std::fs::write(&f, b"12345").unwrap();
+        let by_path = collect(&f, &std::fs::symlink_metadata(&f).unwrap());
+        let by_handle = collect_open(&std::fs::File::open(&f).unwrap()).unwrap();
+        assert_eq!(by_handle.size, 5);
+        assert_eq!(by_handle.kind, Some(FileKind::File));
+        assert_eq!(by_handle.file_id, by_path.file_id);
+        assert_eq!(by_handle.mtime_ns, by_path.mtime_ns);
+        assert_eq!(by_handle.ctime_ns, by_path.ctime_ns);
+    }
+
+    #[test]
     fn raw_path_is_not_empty() {
         assert!(!raw_path(Path::new("abc")).is_empty());
+        let p = Path::new("dir/ä b.txt");
+        assert_eq!(path_from_raw(&raw_path(p)), p);
     }
 
     #[cfg(unix)]

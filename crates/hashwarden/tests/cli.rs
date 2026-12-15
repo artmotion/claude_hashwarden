@@ -200,7 +200,7 @@ fn duplicates_report() {
     assert_eq!(code, 0);
     assert!(out.contains("1 duplicate groups"), "{out}");
     assert!(out.contains("img1.jpg"));
-    assert!(out.contains("1 empty files ignored"));
+    assert!(out.contains("candidate files checked"));
     let (_, out, _) = run(&e, &["dupes", "1", "--min-size", "8K", "--format", "json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["groups"].as_array().unwrap().len(), 0);

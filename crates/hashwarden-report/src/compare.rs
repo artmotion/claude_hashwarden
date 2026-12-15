@@ -1,10 +1,23 @@
-//! Compare two runs and list what changed.
+//! Compare two runs with constant memory.
+//!
+//! Both runs are read as streams sorted by sort key and merged like the
+//! merge step of merge sort. Entries present in both runs are compared on the
+//! spot. Entries present on only one side are candidates for "moved"; they
+//! are spilled to a temporary SQLite file on disk, and after the merge the
+//! moves are paired there with window functions (SQLite sorts on disk). So
+//! memory stays flat for 50M or 100M entries; disk use is proportional to
+//! the number of added + removed entries only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 
 use hashwarden_core::config::Check;
 use hashwarden_core::model::{EntryStatus, FileKind, FileRecord};
+use rusqlite::{Connection, params};
 use serde::Serialize;
+
+use crate::strength;
 
 /// Kind of change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, PartialOrd, Ord)]
@@ -29,6 +42,21 @@ pub enum ChangeKind {
     Unverifiable,
 }
 
+impl ChangeKind {
+    /// Stable name used in summaries.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ChangeKind::ContentChanged => "content_changed",
+            ChangeKind::MetadataChanged => "metadata_changed",
+            ChangeKind::New => "new",
+            ChangeKind::Removed => "removed",
+            ChangeKind::Moved { .. } => "moved",
+            ChangeKind::Unstable => "unstable",
+            ChangeKind::Unverifiable => "unverifiable",
+        }
+    }
+}
+
 /// One reported change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
@@ -39,6 +67,52 @@ pub struct Change {
     pub kind: ChangeKind,
     /// Human readable details, for example `size 10 -> 12`.
     pub details: Vec<String>,
+}
+
+/// Receives changes as they are found.
+pub trait ChangeSink {
+    /// One change.
+    fn change(&mut self, c: &Change) -> io::Result<()>;
+}
+
+impl ChangeSink for Vec<Change> {
+    fn change(&mut self, c: &Change) -> io::Result<()> {
+        self.push(c.clone());
+        Ok(())
+    }
+}
+
+/// Counts per change kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CompareStats {
+    /// Count per kind name.
+    pub counts: BTreeMap<&'static str, u64>,
+    /// Entries compared on both sides.
+    pub matched: u64,
+}
+
+impl CompareStats {
+    /// Total number of changes.
+    pub fn total(&self) -> u64 {
+        self.counts.values().sum()
+    }
+}
+
+/// Compare error.
+#[derive(Debug, thiserror::Error)]
+pub enum CompareError {
+    /// Reading a run failed.
+    #[error("reading run: {0}")]
+    Source(String),
+    /// Writing the report failed.
+    #[error("writing report: {0}")]
+    Io(#[from] io::Error),
+    /// Spill database failed.
+    #[error("spill database: {0}")]
+    Spill(#[from] rusqlite::Error),
+    /// Input not sorted by sort key.
+    #[error("input of {0} run is not sorted by sort key")]
+    Unsorted(&'static str),
 }
 
 fn fmt_opt<T: std::fmt::Display>(v: &Option<T>) -> String {
@@ -83,7 +157,7 @@ fn content_differs(a: &FileRecord, b: &FileRecord) -> Option<Vec<String>> {
 }
 
 /// Compare one entry present in both runs.
-fn compare_entry(old: &FileRecord, new: &FileRecord, checks: &[Check]) -> Option<Change> {
+pub fn compare_entry(old: &FileRecord, new: &FileRecord, checks: &[Check]) -> Option<Change> {
     let growing = is_growing(new) || is_growing(old);
     let mut meta = Vec::new();
     let (a, b) = (&old.meta, &new.meta);
@@ -169,102 +243,254 @@ fn compare_entry(old: &FileRecord, new: &FileRecord, checks: &[Check]) -> Option
     })
 }
 
-/// Same identity (file id on the same device) or same size and equal hashes.
-fn same_file(old: &FileRecord, new: &FileRecord) -> bool {
-    if old.meta.kind != Some(FileKind::File) || new.meta.kind != Some(FileKind::File) {
-        return false;
-    }
-    if old.meta.file_id.is_some()
-        && old.meta.file_id == new.meta.file_id
-        && old.meta.device == new.meta.device
-    {
-        return true;
-    }
-    old.meta.size == new.meta.size
-        && !old.hashes.is_empty()
-        && content_differs(old, new).is_some_and(|d| d.is_empty())
+/// Content signature for move matching: strongest algorithm and its digest.
+fn signature(r: &FileRecord) -> Option<String> {
+    r.hashes
+        .iter()
+        .max_by_key(|(k, _)| (strength(k), *k))
+        .map(|(k, v)| format!("{k}:{}", hex::encode(v)))
 }
 
-/// Compare two runs. `checks_for` maps a rule path to its watched attributes.
+/// Added/removed candidates on disk.
+struct MoveSpill {
+    conn: Connection,
+    _file: tempfile::NamedTempFile,
+    pending: u64,
+}
+
+impl MoveSpill {
+    fn new(dir: &Path) -> Result<Self, CompareError> {
+        std::fs::create_dir_all(dir)?;
+        let file = tempfile::Builder::new()
+            .prefix("hashwarden-compare-")
+            .suffix(".db")
+            .tempfile_in(dir)?;
+        let conn = Connection::open(file.path())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA temp_store = FILE; PRAGMA cache_size = -16000;
+             CREATE TABLE cand(side INTEGER NOT NULL, skey BLOB NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
+                 device INTEGER, file_id INTEGER, is_file INTEGER NOT NULL, sig TEXT, matched INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (side, skey)) WITHOUT ROWID;
+             CREATE TABLE moves(new_skey BLOB NOT NULL, new_path TEXT NOT NULL, old_skey BLOB NOT NULL, old_path TEXT NOT NULL);
+             BEGIN;",
+        )?;
+        Ok(MoveSpill {
+            conn,
+            _file: file,
+            pending: 0,
+        })
+    }
+
+    fn add(&mut self, side: i64, r: &FileRecord) -> Result<(), CompareError> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO cand(side, skey, path, size, device, file_id, is_file, sig) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?
+            .execute(params![
+                side,
+                r.skey,
+                r.path,
+                r.meta.size as i64,
+                r.meta.device.map(|v| v as i64),
+                r.meta.file_id.map(|v| v as i64),
+                (r.meta.kind == Some(FileKind::File)) as i64,
+                signature(r),
+            ])?;
+        self.pending += 1;
+        if self.pending >= 50_000 {
+            self.conn.execute_batch("COMMIT; BEGIN;")?;
+            self.pending = 0;
+        }
+        Ok(())
+    }
+
+    /// Pair moves, then emit moved, new and removed entries (each in sort key order).
+    fn finish(
+        self,
+        stats: &mut CompareStats,
+        sink: &mut dyn ChangeSink,
+    ) -> Result<(), CompareError> {
+        // Rank candidates per key on each side, index one side, then join on
+        // (key, rank): pairs copies one-to-one, all on disk.
+        let pair = |key: &str, extra: &str| {
+            format!(
+                "DROP TABLE IF EXISTS ra; DROP TABLE IF EXISTS rr;
+                 CREATE TABLE ra AS SELECT skey, path, {key}, ROW_NUMBER() OVER (PARTITION BY {key} ORDER BY skey) rn
+                   FROM cand WHERE side = 1 AND matched = 0 AND is_file = 1 {extra};
+                 CREATE TABLE rr AS SELECT skey, path, {key}, ROW_NUMBER() OVER (PARTITION BY {key} ORDER BY skey) rn
+                   FROM cand WHERE side = 0 AND matched = 0 AND is_file = 1 {extra};
+                 CREATE INDEX rr_key ON rr({key}, rn);
+                 INSERT INTO moves SELECT ra.skey, ra.path, rr.skey, rr.path FROM ra JOIN rr USING ({key}, rn);
+                 UPDATE cand SET matched = 1 WHERE side = 1 AND skey IN (SELECT new_skey FROM moves);
+                 UPDATE cand SET matched = 1 WHERE side = 0 AND skey IN (SELECT old_skey FROM moves);"
+            )
+        };
+        self.conn.execute_batch("COMMIT;")?;
+        // 1. Same file identity (device + file id) and same size.
+        self.conn.execute_batch(&pair(
+            "device, file_id, size",
+            "AND file_id IS NOT NULL AND device IS NOT NULL",
+        ))?;
+        // 2. Same size and same strongest digest (non-empty files only).
+        self.conn
+            .execute_batch(&pair("size, sig", "AND sig IS NOT NULL AND size > 0"))?;
+
+        let mut emit =
+            |kind_of: &dyn Fn(String) -> ChangeKind, sql: &str| -> Result<(), CompareError> {
+                let mut st = self.conn.prepare(sql)?;
+                let mut rows = st.query([])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(0)?;
+                    let other: String = row.get(1)?;
+                    let c = Change {
+                        path,
+                        kind: kind_of(other),
+                        details: vec![],
+                    };
+                    *stats.counts.entry(c.kind.name()).or_default() += 1;
+                    sink.change(&c)?;
+                }
+                Ok(())
+            };
+        emit(
+            &|from| ChangeKind::Moved { from },
+            "SELECT new_path, old_path FROM moves ORDER BY new_skey",
+        )?;
+        emit(
+            &|_| ChangeKind::New,
+            "SELECT path, '' FROM cand WHERE side = 1 AND matched = 0 ORDER BY skey",
+        )?;
+        emit(
+            &|_| ChangeKind::Removed,
+            "SELECT path, '' FROM cand WHERE side = 0 AND matched = 0 ORDER BY skey",
+        )?;
+        Ok(())
+    }
+}
+
+/// A record stream as consumed by [`compare_streams`].
+pub type RecordStream<'a, E> = &'a mut dyn Iterator<Item = Result<FileRecord, E>>;
+
+fn next_rec<E: std::fmt::Display>(
+    it: RecordStream<'_, E>,
+    prev: Option<&FileRecord>,
+    side: &'static str,
+) -> Result<Option<FileRecord>, CompareError> {
+    match it.next() {
+        None => Ok(None),
+        Some(Err(e)) => Err(CompareError::Source(e.to_string())),
+        Some(Ok(r)) => {
+            if prev.is_some_and(|p| p.skey >= r.skey) {
+                return Err(CompareError::Unsorted(side));
+            }
+            Ok(Some(r))
+        }
+    }
+}
+
+/// Compare two runs given as streams sorted by sort key. Changes go to `sink`
+/// as they are found; `spill_dir` holds a temporary file for move matching.
+/// `checks_for` maps a rule path to its watched attributes.
+pub fn compare_streams<E: std::fmt::Display>(
+    old: RecordStream<'_, E>,
+    new: RecordStream<'_, E>,
+    checks_for: &dyn Fn(&str) -> Vec<Check>,
+    spill_dir: &Path,
+    sink: &mut dyn ChangeSink,
+) -> Result<CompareStats, CompareError> {
+    let mut stats = CompareStats::default();
+    let mut spill = MoveSpill::new(spill_dir)?;
+    let mut checks_cache: BTreeMap<String, Vec<Check>> = BTreeMap::new();
+    let mut o = next_rec(old, None, "old")?;
+    let mut n = next_rec(new, None, "new")?;
+    loop {
+        match (o.take(), n.take()) {
+            (None, None) => break,
+            (Some(a), None) => {
+                spill.add(0, &a)?;
+                o = next_rec(old, Some(&a), "old")?;
+            }
+            (None, Some(b)) => {
+                spill.add(1, &b)?;
+                n = next_rec(new, Some(&b), "new")?;
+            }
+            (Some(a), Some(b)) => match a.skey.cmp(&b.skey) {
+                std::cmp::Ordering::Less => {
+                    spill.add(0, &a)?;
+                    o = next_rec(old, Some(&a), "old")?;
+                    n = Some(b);
+                }
+                std::cmp::Ordering::Greater => {
+                    spill.add(1, &b)?;
+                    n = next_rec(new, Some(&b), "new")?;
+                    o = Some(a);
+                }
+                std::cmp::Ordering::Equal => {
+                    stats.matched += 1;
+                    let checks = checks_cache
+                        .entry(b.rule.clone())
+                        .or_insert_with(|| checks_for(&b.rule));
+                    if let Some(c) = compare_entry(&a, &b, checks) {
+                        *stats.counts.entry(c.kind.name()).or_default() += 1;
+                        sink.change(&c)?;
+                    }
+                    o = next_rec(old, Some(&a), "old")?;
+                    n = next_rec(new, Some(&b), "new")?;
+                }
+            },
+        }
+    }
+    spill.finish(&mut stats, sink)?;
+    Ok(stats)
+}
+
+/// Convenience for small, in-memory runs: sorts, compares, returns changes
+/// ordered by path.
 pub fn compare(
     old: &[FileRecord],
     new: &[FileRecord],
     checks_for: &dyn Fn(&str) -> Vec<Check>,
 ) -> Vec<Change> {
-    let old_by: HashMap<&str, &FileRecord> = old.iter().map(|r| (r.path.as_str(), r)).collect();
-    let new_by: HashMap<&str, &FileRecord> = new.iter().map(|r| (r.path.as_str(), r)).collect();
-    let mut changes = Vec::new();
-    let mut added: Vec<&FileRecord> = Vec::new();
-    for n in new {
-        match old_by.get(n.path.as_str()) {
-            Some(o) => {
-                if let Some(c) = compare_entry(o, n, &checks_for(&n.rule)) {
-                    changes.push(c);
-                }
-            }
-            None => added.push(n),
-        }
-    }
-    let mut removed: Vec<&FileRecord> = old
-        .iter()
-        .filter(|o| !new_by.contains_key(o.path.as_str()))
-        .collect();
-    for n in added {
-        if let Some(pos) = removed.iter().position(|o| same_file(o, n)) {
-            let o = removed.remove(pos);
-            changes.push(Change {
-                path: n.path.clone(),
-                kind: ChangeKind::Moved {
-                    from: o.path.clone(),
-                },
-                details: vec![],
-            });
-        } else {
-            changes.push(Change {
-                path: n.path.clone(),
-                kind: ChangeKind::New,
-                details: vec![],
-            });
-        }
-    }
-    for o in removed {
-        changes.push(Change {
-            path: o.path.clone(),
-            kind: ChangeKind::Removed,
-            details: vec![],
-        });
-    }
-    changes.sort_by(|a, b| a.path.cmp(&b.path).then(a.kind.cmp(&b.kind)));
-    changes
+    let mut a = old.to_vec();
+    let mut b = new.to_vec();
+    a.sort_by(|x, y| x.skey.cmp(&y.skey));
+    b.sort_by(|x, y| x.skey.cmp(&y.skey));
+    let mut out: Vec<Change> = Vec::new();
+    let mut ia = a.into_iter().map(Ok::<_, String>);
+    let mut ib = b.into_iter().map(Ok::<_, String>);
+    compare_streams(
+        &mut ia,
+        &mut ib,
+        checks_for,
+        &std::env::temp_dir(),
+        &mut out,
+    )
+    .expect("in-memory compare");
+    out.sort_by(|x, y| x.path.cmp(&y.path).then(x.kind.cmp(&y.kind)));
+    out
 }
 
 /// Count changes per kind name (for summaries).
-pub fn summary(changes: &[Change]) -> BTreeMap<&'static str, usize> {
+pub fn summary(changes: &[Change]) -> BTreeMap<&'static str, u64> {
     let mut m = BTreeMap::new();
     for c in changes {
-        let k = match c.kind {
-            ChangeKind::ContentChanged => "content_changed",
-            ChangeKind::MetadataChanged => "metadata_changed",
-            ChangeKind::New => "new",
-            ChangeKind::Removed => "removed",
-            ChangeKind::Moved { .. } => "moved",
-            ChangeKind::Unstable => "unstable",
-            ChangeKind::Unverifiable => "unverifiable",
-        };
-        *m.entry(k).or_default() += 1;
+        *m.entry(c.kind.name()).or_default() += 1;
     }
     m
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hashwarden_core::model::FileMeta;
+    use hashwarden_core::sortkey::sort_key;
 
     pub(crate) fn file(path: &str, size: u64, h: &[(&str, &[u8])]) -> FileRecord {
         FileRecord {
             path: path.into(),
             path_raw: vec![],
+            skey: sort_key(Path::new(path)),
             meta: FileMeta {
                 kind: Some(FileKind::File),
                 size,
@@ -346,7 +572,7 @@ mod tests {
         assert_eq!(m.details, vec!["uid 1000 -> 0", "mode 644 -> 600"]);
         let s = summary(&ch);
         assert_eq!(s["moved"], 1);
-        assert_eq!(s.values().sum::<usize>(), 7);
+        assert_eq!(s.values().sum::<u64>(), 7);
     }
 
     #[test]
@@ -402,16 +628,101 @@ mod tests {
         assert!(compare(std::slice::from_ref(&d), &[d2], &all).is_empty());
         let mut moved_dir = d.clone();
         moved_dir.path = "/e".into();
+        moved_dir.skey = sort_key(Path::new("/e"));
         let ch = compare(&[d], &[moved_dir], &all);
         assert_eq!(ch.len(), 2);
     }
 
     #[test]
-    fn move_by_identical_hashes() {
+    fn move_by_identical_hashes_and_one_to_one_pairing() {
         let o = file("/x", 3, &[("sha256", b"k")]);
         let mut n = file("/y", 3, &[("sha256", b"k")]);
         n.meta.device = Some(2);
         let ch = compare(&[o], &[n], &all);
         assert_eq!(ch[0].kind, ChangeKind::Moved { from: "/x".into() });
+
+        // Two removed copies, three added copies with the same content:
+        // two moves, one new. Inode reuse with a different size is not a move.
+        let mut olds = vec![
+            file("/o1", 8, &[("sha256", b"c")]),
+            file("/o2", 8, &[("sha256", b"c")]),
+        ];
+        for (i, r) in olds.iter_mut().enumerate() {
+            r.meta.file_id = Some(10 + i as u64);
+        }
+        let mut news = vec![
+            file("/n1", 8, &[("sha256", b"c")]),
+            file("/n2", 8, &[("sha256", b"c")]),
+            file("/n3", 8, &[("sha256", b"c")]),
+        ];
+        for (i, r) in news.iter_mut().enumerate() {
+            r.meta.file_id = Some(20 + i as u64);
+        }
+        let mut reused = file("/r-new", 9, &[("sha256", b"other")]);
+        reused.meta.file_id = Some(777);
+        let mut reused_old = file("/r-old", 5, &[("sha256", b"gone")]);
+        reused_old.meta.file_id = Some(777);
+        olds.push(reused_old);
+        news.push(reused);
+        let s = summary(&compare(&olds, &news, &all));
+        assert_eq!(s["moved"], 2);
+        assert_eq!(s["new"], 2);
+        assert_eq!(s["removed"], 1);
+    }
+
+    struct CountSink(u64);
+    impl ChangeSink for CountSink {
+        fn change(&mut self, _: &Change) -> io::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn many_added_and_removed_entries_stream_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let olds: Vec<_> = (0..30_000u64)
+            .map(|i| {
+                file(
+                    &format!("/old/{i:06}"),
+                    10 + i,
+                    &[("sha256", &i.to_le_bytes())],
+                )
+            })
+            .collect();
+        let news: Vec<_> = (0..30_000u64)
+            .map(|i| {
+                file(
+                    &format!("/new/{i:06}"),
+                    10 + i,
+                    &[("sha256", &i.to_le_bytes())],
+                )
+            })
+            .collect();
+        let mut a = olds.into_iter().map(Ok::<_, String>);
+        let mut b = news.into_iter().map(Ok::<_, String>);
+        let mut count = CountSink(0);
+        let stats = compare_streams(&mut a, &mut b, &all, dir.path(), &mut count).unwrap();
+        assert_eq!(stats.counts["moved"], 30_000);
+        assert_eq!(count.0, 30_000);
+        assert_eq!(stats.total(), 30_000);
+        // The spill file is removed afterwards.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn errors_and_unsorted_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad = vec![Err::<FileRecord, String>("boom".into())].into_iter();
+        let mut empty = std::iter::empty::<Result<FileRecord, String>>();
+        let mut sink: Vec<Change> = Vec::new();
+        let e = compare_streams(&mut bad, &mut empty, &all, dir.path(), &mut sink).unwrap_err();
+        assert!(e.to_string().contains("boom"));
+        let mut unsorted = vec![Ok(file("/b", 1, &[])), Ok(file("/a", 1, &[]))].into_iter();
+        let mut empty = std::iter::empty::<Result<FileRecord, String>>();
+        let e =
+            compare_streams(&mut empty, &mut unsorted, &all, dir.path(), &mut sink).unwrap_err();
+        assert!(matches!(e, CompareError::Unsorted("new")));
+        assert_eq!(ChangeKind::Unverifiable.name(), "unverifiable");
     }
 }

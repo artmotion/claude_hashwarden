@@ -42,6 +42,11 @@ pub fn file_info(path: &Path) -> Option<FileInfo> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
+    handle_info(&f)
+}
+
+/// File id, volume serial and link count of an open handle.
+pub fn handle_info(f: &File) -> Option<FileInfo> {
     // SAFETY: the handle is valid for the lifetime of `f`; the struct is plain data.
     unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();

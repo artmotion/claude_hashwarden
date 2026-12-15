@@ -9,6 +9,7 @@ use std::path::Path;
 
 use hashwarden_core::config::Priority;
 
+pub mod fs;
 pub mod meta;
 pub mod walk;
 #[cfg(windows)]

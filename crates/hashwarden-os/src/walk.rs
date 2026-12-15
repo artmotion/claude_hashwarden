@@ -9,6 +9,8 @@ use hashwarden_core::config::SkipLedger;
 use hashwarden_core::model::{FileKind, FileMeta, SkipRecord};
 use hashwarden_core::rules::{Decision, RuleSet, SkipReason};
 
+use crate::fs::{Entry, FsAccess};
+
 /// Walk options.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WalkOptions {
@@ -44,10 +46,18 @@ fn error_reason(e: &io::Error) -> SkipReason {
     }
 }
 
+struct Frame {
+    dir: PathBuf,
+    entries: std::vec::IntoIter<Entry>,
+    glob_counts: BTreeMap<String, u64>,
+}
+
 struct Walker<'a> {
+    fs: &'a dyn FsAccess,
     rules: &'a RuleSet,
     opts: WalkOptions,
-    sink: &'a mut dyn FnMut(WalkEvent),
+    sink: &'a mut dyn FnMut(WalkEvent) -> bool,
+    stopped: bool,
 }
 
 impl Walker<'_> {
@@ -62,25 +72,24 @@ impl Walker<'_> {
         if rule_based && self.opts.ledger == SkipLedger::Off {
             return;
         }
-        (self.sink)(WalkEvent::Skip(SkipRecord {
+        if !(self.sink)(WalkEvent::Skip(SkipRecord {
             path: path.display().to_string(),
             reason,
             detail,
             count,
-        }));
+        })) {
+            self.stopped = true;
+        }
     }
 
-    /// Stat and emit one path. Returns `Some(device)` if it is a directory to descend into.
-    fn visit(&mut self, path: &Path, root_dev: Option<u64>) -> Option<Option<u64>> {
-        let md = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) => {
-                self.skip(path, error_reason(&e), e.to_string(), 1);
-                return None;
-            }
-        };
-        let meta = crate::meta::collect(path, &md);
-        let decision = self.rules.classify(path);
+    /// Emit an entry; returns a frame to descend into for directories.
+    fn emit(
+        &mut self,
+        path: PathBuf,
+        meta: FileMeta,
+        decision: Decision,
+        root_dev: Option<u64>,
+    ) -> Option<Frame> {
         let is_dir = meta.kind == Some(FileKind::Dir);
         if is_dir
             && self.opts.one_filesystem
@@ -89,20 +98,34 @@ impl Walker<'_> {
             && meta.device != root_dev
         {
             self.skip(
-                path,
+                &path,
                 SkipReason::OtherFilesystem,
                 "one_filesystem".into(),
                 1,
             );
             return None;
         }
-        let dev = meta.device;
-        (self.sink)(WalkEvent::Entry {
-            path: path.to_path_buf(),
+        if !(self.sink)(WalkEvent::Entry {
+            path: path.clone(),
             meta,
             decision,
-        });
-        is_dir.then_some(root_dev.or(dev))
+        }) {
+            self.stopped = true;
+        }
+        if !is_dir || self.stopped {
+            return None;
+        }
+        match self.fs.list(&path) {
+            Ok(entries) => Some(Frame {
+                dir: path,
+                entries: entries.into_iter(),
+                glob_counts: BTreeMap::new(),
+            }),
+            Err(e) => {
+                self.skip(&path, error_reason(&e), e.to_string(), 1);
+                None
+            }
+        }
     }
 
     fn run(&mut self, root: &Path) {
@@ -110,57 +133,76 @@ impl Walker<'_> {
             self.skip(root, reason, by, 1);
             return;
         }
-        let Some(root_dev) = self.visit(root, None) else {
-            return;
-        };
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(rd) => rd,
-                Err(e) => {
-                    self.skip(&dir, error_reason(&e), e.to_string(), 1);
-                    continue;
-                }
-            };
-            let mut children: Vec<PathBuf> = Vec::new();
-            for entry in entries {
-                match entry {
-                    Ok(e) => children.push(e.path()),
-                    Err(e) => self.skip(&dir, error_reason(&e), e.to_string(), 1),
-                }
+        let meta = match self.fs.stat(root) {
+            Ok(m) => m,
+            Err(e) => {
+                self.skip(root, error_reason(&e), e.to_string(), 1);
+                return;
             }
-            children.sort();
-            let mut glob_counts: BTreeMap<String, u64> = BTreeMap::new();
-            let mut subdirs = Vec::new();
-            for child in children {
-                match self.rules.classify(&child) {
-                    Decision::Skip {
-                        reason: SkipReason::IgnoreGlob,
-                        by,
-                    } if self.opts.ledger == SkipLedger::Roots => {
-                        *glob_counts.entry(by).or_default() += 1;
-                    }
-                    Decision::Skip { reason, by } => self.skip(&child, reason, by, 1),
-                    _ => {
-                        if self.visit(&child, root_dev).is_some() {
-                            subdirs.push(child);
+        };
+        let root_dev = meta.device;
+        let decision = self.rules.classify(root);
+        let mut stack: Vec<Frame> = self
+            .emit(root.to_path_buf(), meta, decision, root_dev)
+            .into_iter()
+            .collect();
+        // Pre-order: every directory is followed directly by its whole subtree,
+        // children in byte order of their names (= sort key order).
+        while let Some(frame) = stack.last_mut() {
+            if self.stopped {
+                return;
+            }
+            let Some(entry) = frame.entries.next() else {
+                let done = stack.pop().expect("frame exists");
+                for (pattern, count) in done.glob_counts {
+                    self.skip(&done.dir, SkipReason::IgnoreGlob, pattern, count);
+                }
+                continue;
+            };
+            let child = frame.dir.join(&entry.name);
+            match self.rules.classify(&child) {
+                Decision::Skip {
+                    reason: SkipReason::IgnoreGlob,
+                    by,
+                } if self.opts.ledger == SkipLedger::Roots => {
+                    *frame.glob_counts.entry(by).or_default() += 1;
+                }
+                Decision::Skip { reason, by } => self.skip(&child, reason, by, 1),
+                decision => match entry.meta {
+                    Err(e) => self.skip(&child, error_reason(&e), e.to_string(), 1),
+                    Ok(meta) => {
+                        if let Some(f) = self.emit(child, meta, decision, root_dev) {
+                            stack.push(f);
                         }
                     }
-                }
+                },
             }
-            for (pattern, count) in glob_counts {
-                self.skip(&dir, SkipReason::IgnoreGlob, pattern, count);
-            }
-            // Reverse so the stack pops children in sorted order.
-            stack.extend(subdirs.into_iter().rev());
         }
     }
 }
 
-/// Walk all rule roots, sending every event to `sink`.
-pub fn walk(rules: &RuleSet, opts: WalkOptions, sink: &mut dyn FnMut(WalkEvent)) {
-    let mut w = Walker { rules, opts, sink };
-    for root in rules.roots() {
+/// Walk all rule roots (in sort key order) through `fs`, sending every event to `sink`.
+/// Entries arrive in sort key order; skip lines may arrive later than their position.
+/// The walk stops early when `sink` returns `false`.
+pub fn walk(
+    fs: &dyn FsAccess,
+    rules: &RuleSet,
+    opts: WalkOptions,
+    sink: &mut dyn FnMut(WalkEvent) -> bool,
+) {
+    let mut roots = rules.roots();
+    roots.sort_by_cached_key(|r| hashwarden_core::sortkey::sort_key(r));
+    let mut w = Walker {
+        fs,
+        rules,
+        opts,
+        sink,
+        stopped: false,
+    };
+    for root in roots {
+        if w.stopped {
+            break;
+        }
         w.run(&root);
     }
 }
@@ -199,7 +241,10 @@ mod tests {
 
     fn collect(rs: &RuleSet, opts: WalkOptions) -> Vec<WalkEvent> {
         let mut out = Vec::new();
-        walk(rs, opts, &mut |e| out.push(e));
+        walk(&crate::fs::Direct, rs, opts, &mut |e| {
+            out.push(e);
+            true
+        });
         out
     }
 
@@ -229,8 +274,8 @@ mod tests {
                 "",
                 "a.txt",
                 "logs",
-                "sub",
                 "logs/app.log",
+                "sub",
                 "sub/deep",
                 "sub/deep/d.txt"
             ]
@@ -298,6 +343,14 @@ mod tests {
         let rs = rules(&missing, &dir.path().join("data"), "");
         let ev = collect(&rs, WalkOptions::default());
         assert!(matches!(&ev[..], [WalkEvent::Skip(s)] if s.reason == SkipReason::Unreadable));
+        // A file as root is emitted without descending.
+        let f = dir.path().join("single");
+        std::fs::write(&f, b"x").unwrap();
+        let rs = rules(&f, &dir.path().join("data"), "");
+        assert!(matches!(
+            &collect(&rs, WalkOptions::default())[..],
+            [WalkEvent::Entry { .. }]
+        ));
 
         // Root equal to data dir is skipped as data_dir.
         let rs = rules(&dir.path().join("data"), &dir.path().join("data"), "");
@@ -324,6 +377,18 @@ mod tests {
                 |e| matches!(e, WalkEvent::Skip(s) if s.reason == SkipReason::PermissionDenied)
             )
         );
+    }
+
+    #[test]
+    fn sink_can_stop_the_walk() {
+        let (dir, root) = setup();
+        let rs = rules(&root, &dir.path().join("data"), "");
+        let mut n = 0;
+        walk(&crate::fs::Direct, &rs, WalkOptions::default(), &mut |_| {
+            n += 1;
+            n < 3
+        });
+        assert_eq!(n, 3);
     }
 
     #[test]
