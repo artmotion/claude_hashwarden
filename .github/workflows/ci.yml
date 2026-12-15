@@ -76,7 +76,10 @@ jobs:
       - name: Coverage
         run: cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info ${{ matrix.gate }}
       - name: Summary
-        run: cargo llvm-cov report --summary-only
+        shell: bash
+        run: |
+          cargo llvm-cov report --summary-only | tee cov.txt
+          echo "::notice title=coverage ${{ matrix.os }}::$(grep -E '^TOTAL' cov.txt | tr -s ' ')"
       - uses: actions/upload-artifact@v4
         with:
           name: lcov-${{ matrix.os }}
