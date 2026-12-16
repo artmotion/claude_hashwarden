@@ -24,6 +24,27 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// Storage backend for runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// One SQLite database file (`hashwarden.db`). Good up to a few million files.
+    #[default]
+    Sqlite,
+    /// One immutable Parquet file per run, duplicate search and ad-hoc SQL via DuckDB.
+    /// Meant for tens of millions of files.
+    Parquet,
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Backend::Sqlite => "sqlite",
+            Backend::Parquet => "parquet",
+        })
+    }
+}
+
 /// CPU and I/O priority of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +163,12 @@ pub struct Config {
     /// Where runs are stored. Default: OS specific, see [`default_data_dir`].
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
+    /// Storage backend (`sqlite` or `parquet`).
+    #[serde(default)]
+    pub backend: Backend,
+    /// Memory limit for DuckDB queries in MB (parquet backend), 0 = 512.
+    #[serde(default)]
+    pub query_memory_mb: u64,
     /// CPU / I/O priority.
     #[serde(default)]
     pub priority: Priority,

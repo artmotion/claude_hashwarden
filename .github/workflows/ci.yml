@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           # Short diagnostics become annotations: the logs are not always readable.
-          if ! cargo clippy --workspace --all-targets --message-format=short -- -D warnings > clippy.txt 2>&1; then
+          if ! cargo clippy --workspace --all-targets --message-format=short --color never -- -D warnings > clippy.txt 2>&1; then
             grep -E "(error|warning)" clippy.txt | head -20 | while IFS= read -r line; do
               echo "::error title=clippy::$line"
             done

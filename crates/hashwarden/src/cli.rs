@@ -39,11 +39,12 @@ fn privilege_lines() -> Vec<(bool, String)> {
     }
     lines
 }
+use hashwarden_core::config::Backend;
 use hashwarden_os::walk::{WalkEvent, WalkOptions, walk};
 use hashwarden_report::compare::compare_streams;
 use hashwarden_report::dupes::find_duplicates_stream;
 use hashwarden_report::render::{self, CompareWriter, DupWriter, Format};
-use hashwarden_store::{RecordIter, SqliteStore, Store};
+use hashwarden_store::{ParquetStore, RecordIter, SqliteStore, Store};
 
 use crate::scan::{ScanRequest, ScanStats, scan};
 
@@ -152,6 +153,12 @@ pub enum Command {
         #[arg(long)]
         algos: Option<String>,
     },
+    /// Ad-hoc SQL over all finished runs (backend = "parquet"; DuckDB dialect).
+    /// Views: files, hashes, runs.
+    Sql {
+        /// The query, e.g. "SELECT size, count(*) FROM files GROUP BY ALL ORDER BY 2 DESC LIMIT 10".
+        query: String,
+    },
 }
 
 /// `config` sub-commands.
@@ -222,11 +229,19 @@ fn load(path: &Path) -> Result<Ctx> {
     })
 }
 
-fn open_store(cfg: &Config) -> Result<Box<dyn Store>> {
+fn data_dir(cfg: &Config) -> Result<PathBuf> {
     let dir = cfg.data_dir();
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("cannot create data_dir {}", dir.display()))?;
-    Ok(Box::new(SqliteStore::open(&dir.join("hashwarden.db"))?))
+    Ok(dir)
+}
+
+fn open_store(cfg: &Config) -> Result<Box<dyn Store>> {
+    let dir = data_dir(cfg)?;
+    Ok(match cfg.backend {
+        Backend::Sqlite => Box::new(SqliteStore::open(&dir.join("hashwarden.db"))?),
+        Backend::Parquet => Box::new(ParquetStore::open(&dir, cfg.query_memory_mb)?),
+    })
 }
 
 /// Folder for temporary spill files (compare).
@@ -603,6 +618,15 @@ pub fn run(cli: Cli, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
             Ok(0)
         }
         Command::Bench { size_mb, algos } => bench(*size_mb, algos.as_deref(), out).map(|()| 0),
+        Command::Sql { query } => {
+            let ctx = load(&path)?;
+            if ctx.cfg.backend != Backend::Parquet {
+                anyhow::bail!("the sql command needs backend = \"parquet\" in the config");
+            }
+            let store = ParquetStore::open(&data_dir(&ctx.cfg)?, ctx.cfg.query_memory_mb)?;
+            writeln!(out, "{}", store.sql(query)?)?;
+            Ok(0)
+        }
         Command::Init { priority, force } => {
             let ctx = load(&path)?;
             let mut store = open_store(&ctx.cfg)?;

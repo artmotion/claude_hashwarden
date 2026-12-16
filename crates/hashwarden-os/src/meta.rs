@@ -137,8 +137,10 @@ pub fn path_from_raw(raw: &[u8]) -> std::path::PathBuf {
     {
         use std::os::windows::ffi::OsStringExt;
         let wide: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide))
     }

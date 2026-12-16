@@ -12,8 +12,10 @@
 
 use hashwarden_core::model::{FileRecord, RunInfo, RunMode, SkipRecord};
 
+mod parquet;
 mod sqlite;
 
+pub use parquet::ParquetStore;
 pub use sqlite::SqliteStore;
 
 /// Storage error.

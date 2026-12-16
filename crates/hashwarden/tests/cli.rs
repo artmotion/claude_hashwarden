@@ -92,7 +92,16 @@ fn p(root: &Path, rel: &str) -> String {
 
 #[test]
 fn full_lifecycle() {
-    let e = env("");
+    lifecycle("");
+}
+
+#[test]
+fn full_lifecycle_parquet() {
+    lifecycle(r#"backend = "parquet""#);
+}
+
+fn lifecycle(extra: &str) {
+    let e = env(extra);
     let (code, out, err) = run(&e, &["init"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("baseline created: run 1"));
@@ -194,7 +203,19 @@ fn full_lifecycle() {
 
 #[test]
 fn duplicates_report() {
-    let e = env("");
+    duplicates("");
+}
+
+#[test]
+fn duplicates_report_parquet() {
+    duplicates(
+        r#"backend = "parquet"
+query_memory_mb = 64"#,
+    );
+}
+
+fn duplicates(extra: &str) {
+    let e = env(extra);
     assert_eq!(run(&e, &["init"]).0, 0);
     let (code, out, _) = run(&e, &["dupes"]);
     assert_eq!(code, 0);
@@ -358,4 +379,35 @@ fn privilege_split_binary() {
         .args(["--no-split", "config", "check"])
         .assert()
         .stdout(predicate::str::contains("privilege split active").not());
+}
+
+#[test]
+fn sql_command() {
+    let e = env(r#"backend = "parquet""#);
+    assert_eq!(run(&e, &["init"]).0, 0);
+    let (code, out, err) = run(
+        &e,
+        &["sql", "SELECT count(*) AS n FROM files WHERE kind = 'file'"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("| 6 "), "{out}");
+    let (code, out, _) = run(
+        &e,
+        &[
+            "sql",
+            "SELECT algo, count(*) FROM hashes GROUP BY algo ORDER BY algo",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("streebog256") && out.contains("crc32"),
+        "{out}"
+    );
+    let (code, _, err) = run(&e, &["sql", "SELECT * FROM nope"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("duckdb"), "{err}");
+    let s = env("");
+    let (code, _, err) = run(&s, &["sql", "SELECT 1"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("backend"), "{err}");
 }

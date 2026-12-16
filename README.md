@@ -61,6 +61,21 @@ globs = ["*.tmp"]
 globs = ["*.log"]
 ```
 
+## Storage backends
+
+| `backend =` | Layout | Use for |
+|---|---|---|
+| `"sqlite"` (default) | one `hashwarden.db` | up to a few million files |
+| `"parquet"` | one immutable, ZSTD-compressed Parquet file per run plus `catalog.json`; DuckDB for the duplicate search and `hashwarden sql` | tens of millions of files |
+
+Both backends keep memory flat: runs are written and read as sorted streams, a compare is a merge join of two streams, added and removed files are paired as moves in a temporary on-disk table, and the duplicate search only holds one group of equal files at a time. With `parquet`, DuckDB sorts and groups out of core within `query_memory_mb` (default 512) and spills to `data_dir/tmp`.
+
+```sh
+hashwarden sql "SELECT size, count(*) AS n FROM files WHERE run_id = 3 GROUP BY ALL ORDER BY n DESC LIMIT 10"
+```
+
+Views: `files` (all finished runs, column `run_id`), `hashes` (one row per file and algorithm, hex value), `runs`.
+
 ## Privilege split
 
 Started with read privileges, Hashwarden runs as two processes:

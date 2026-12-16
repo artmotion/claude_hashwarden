@@ -49,6 +49,11 @@ thiserror = "2"
 hex = "0.4"
 crossbeam-channel = "0.5"
 rusqlite = { version = "0.44", features = ["bundled"] }
+duckdb = { version = "1.20001", features = ["bundled", "parquet"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60.2"
+arrow-schema = "60.2"
+arrow-cast = { version = "60.2", features = ["prettyprint"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 libc = "0.2"

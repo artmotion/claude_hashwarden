@@ -1,6 +1,6 @@
 [package]
 name = "hashwarden-store"
-description = "Hashwarden storage backends (SQLite first, Parquet/DuckDB later)"
+description = "Hashwarden storage backends (SQLite, Parquet + DuckDB)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,13 @@ hashwarden-core.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 crossbeam-channel.workspace = true
+duckdb.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-cast.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true

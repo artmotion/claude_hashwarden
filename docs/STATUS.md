@@ -2,6 +2,14 @@
 
 Mirror of the newest entry in the 2ndBrain note "Hashwarden Progress Log". Update both together.
 
+## Step B (2026-12-16): Parquet + DuckDB backend
+
+- `backend = "parquet"` (+ `query_memory_mb`, default 512). `data_dir/parquet/catalog.json` + `run-NNNNNN/files.parquet` (ZSTD, row groups max 16k rows / 64 MB, sort-key order) + `skips.jsonl`. Runs are immutable once finished; unfinished runs are `.part` files and get removed.
+- Duplicate candidates: one DuckDB query (memory limit, spills to data_dir/tmp), sorted result written to a temp Parquet file and streamed. Extension autoload/autoinstall disabled, parquet extension linked statically.
+- `hashwarden sql "..."`: views files, hashes, runs.
+- Same e2e lifecycle and dupes tests run on both backends.
+- Bundled DuckDB adds ca. 15 min of C++ compile on 2 cores (cached in CI afterwards).
+
 ## Step C (2026-12-16): privilege split
 
 - `hashwarden_os::broker`: length-prefixed JSON frames, ops stat / list / open / status / priority, out-of-order answers routed by request id, small server thread pool.
