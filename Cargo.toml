@@ -66,3 +66,8 @@ proptest = "1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# No debug info for dependencies: the bundled DuckDB (C++) otherwise makes
+# debug test binaries large enough to break linking on CI runners.
+[profile.dev.package."*"]
+debug = false
