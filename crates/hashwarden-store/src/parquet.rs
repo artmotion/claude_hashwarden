@@ -660,11 +660,14 @@ impl Store for ParquetStore {
             count,
             bytes,
         } = w;
-        files.close()?;
+        // Flush through the handles we wrote with (Windows refuses to flush a read-only handle).
+        let file = files.into_inner()?;
+        file.sync_all()?;
+        drop(file);
         skips.flush()?;
         skips.get_ref().sync_all()?;
+        drop(skips);
         let dir = self.run_dir(run);
-        File::open(dir.join("files.parquet.part"))?.sync_all()?;
         std::fs::rename(dir.join("files.parquet.part"), dir.join("files.parquet"))?;
         let e = self
             .catalog

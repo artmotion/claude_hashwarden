@@ -65,7 +65,7 @@ jobs:
         shell: bash
         run: |
           # Turn the failure details into one annotation (readable via the checks API).
-          msg=$(grep -E -A12 "panicked at|^---- |error\[|^error:" test-output.txt | head -150 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+          msg=$( { grep -E -A12 "panicked at|^---- |error\[|^error:" test-output.txt || tail -40 test-output.txt; } | head -150 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
           echo "::error title=test failures::${msg}"
 
   coverage:
