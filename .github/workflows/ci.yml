@@ -98,12 +98,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
       - name: Coverage
-        run: cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info ${{ matrix.gate }}
-      - name: Summary
         shell: bash
         run: |
-          cargo llvm-cov report --summary-only | tee cov.txt
-          echo "::notice title=coverage ${{ matrix.os }}::$(grep -E '^TOTAL' cov.txt | tr -s ' ')"
+          set -o pipefail
+          cargo llvm-cov --workspace --all-targets --no-fail-fast --lcov --output-path lcov.info 2>&1 | tee cov-run.txt
+      - name: Summary and gate
+        if: always()
+        shell: bash
+        run: |
+          # Failures and the total become annotations (logs are not always readable).
+          if grep -qE "panicked at|^error" cov-run.txt; then
+            msg=$(grep -E -A12 "panicked at|^---- |^error" cov-run.txt | head -120 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=coverage test failures::${msg}"
+          fi
+          cargo llvm-cov report --summary-only > cov.txt || true
+          total=$(grep -E '^TOTAL' cov.txt | tr -s ' ')
+          echo "::notice title=coverage ${{ matrix.os }}::${total}"
+          low=$(awk '$1 ~ /\.rs$/ && $10+0 < 80 {print $1" "$10}' cov.txt | head -20 | sed ':a;N;$!ba;s/\n/%0A/g')
+          [ -n "$low" ] && echo "::notice title=files under 80 % lines::${low}"
+          cargo llvm-cov report ${{ matrix.gate }} > /dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lcov-${{ matrix.os }}
