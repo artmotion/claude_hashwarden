@@ -623,15 +623,21 @@ pub fn spawn_restricted(
         if InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut size) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let ok = UpdateProcThreadAttribute(
-            attr_ptr,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            list.as_ptr().cast(),
-            list.len() * std::mem::size_of::<HANDLE>(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
+        // An empty handle list is invalid: then nothing is inherited at all.
+        let inherit_any = !list.is_empty();
+        let ok = if inherit_any {
+            UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                list.as_ptr().cast(),
+                list.len() * std::mem::size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } else {
+            1
+        };
         if ok == 0 {
             let e = io::Error::last_os_error();
             DeleteProcThreadAttributeList(attr_ptr);
@@ -651,7 +657,7 @@ pub fn spawn_restricted(
             cmd.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1,
+            i32::from(inherit_any),
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             envb.as_ptr().cast(),
             std::ptr::null(),
@@ -778,4 +784,90 @@ pub fn token_status() -> Vec<(bool, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(args: &[&str]) -> String {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let w = command_line(Path::new(r"C:\Program Files\hw\hashwarden.exe"), &args);
+        String::from_utf16(&w[..w.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn command_line_quoting() {
+        assert_eq!(
+            line(&["check", "a b", "", r#"say "hi""#, r"dir\", r"sp ace\"]),
+            r#""C:\Program Files\hw\hashwarden.exe" check "a b" "" "say \"hi\"" dir\ "sp ace\\""#
+        );
+        assert_eq!(line(&[]), r#""C:\Program Files\hw\hashwarden.exe""#);
+    }
+
+    #[test]
+    fn env_block_overrides_and_terminates() {
+        let b = env_block(&[
+            ("HW_TEST_VAR".into(), "1".into()),
+            ("PATH".into(), "x".into()),
+        ]);
+        assert_eq!(&b[b.len() - 2..], &[0, 0]);
+        let text = String::from_utf16_lossy(&b);
+        let entries: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+        assert!(entries.contains(&"HW_TEST_VAR=1"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.to_ascii_uppercase().starts_with("PATH="))
+                .count(),
+            1
+        );
+        assert!(entries.contains(&"PATH=x"));
+    }
+
+    #[test]
+    fn sids_and_status() {
+        let sid = current_user_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        let parsed = Sid::parse(&sid).unwrap();
+        assert_eq!(sid_string(parsed.0), sid);
+        assert!(Sid::parse("not a sid").is_err());
+        let status = token_status();
+        assert!(status.iter().any(|(_, l)| l.contains("Administrators")));
+        assert!(status.iter().any(|(_, l)| l.contains("integrity level")));
+    }
+
+    #[test]
+    fn grant_on_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        grant_user_full_control(dir.path()).unwrap();
+        // Still usable afterwards, and inherited by new children.
+        std::fs::write(dir.path().join("f"), b"x").unwrap();
+        assert!(grant_user_full_control(&dir.path().join("missing")).is_err());
+    }
+
+    /// The real restricted start. Needs an elevated (admin) process, as in
+    /// CI and for the privilege split itself; skipped otherwise.
+    #[test]
+    fn restricted_child_runs_and_reports_exit_code() {
+        if !enable_backup_privilege() {
+            eprintln!("not elevated: restricted spawn not tested");
+            return;
+        }
+        let token = restricted_token().unwrap();
+        drop(token);
+        let cmd =
+            std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+        let child = spawn_restricted(
+            Path::new(&cmd),
+            &["/C".into(), "exit 7".into()],
+            &[("HW_TEST".into(), "1".into())],
+            &[],
+        )
+        .unwrap();
+        assert!(child.raw() != 0);
+        assert_eq!(child.wait().unwrap(), 7);
+        // A program that does not exist fails cleanly.
+        assert!(spawn_restricted(Path::new(r"C:\no\such\program.exe"), &[], &[], &[]).is_err());
+    }
 }
