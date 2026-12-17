@@ -10,6 +10,11 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Platforms: Windows always runs. Linux and macOS jobs run only when the
+# repository variables ENABLE_LINUX / ENABLE_MACOS are set to "true"
+# (Settings -> Secrets and variables -> Actions -> Variables).
+# The cargo-deny check always runs (it needs Linux, takes ca. 1 min).
+#
 # Runners: GitHub-hosted by default. Set the repository variables
 # LINUX_RUNNER / WINDOWS_RUNNER to a self-hosted runner label to use your own
 # machines instead (no Actions minutes used).
@@ -25,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: ${{ fromJSON(format('["windows-latest"{0}]', vars.ENABLE_LINUX == 'true' && ', "ubuntu-latest"' || '')) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -58,8 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS minutes count 10x on private repos: only on manual runs.
-        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["windows-latest", "ubuntu-latest", "macos-latest"]') || fromJSON('["windows-latest", "ubuntu-latest"]') }}
+        os: ${{ fromJSON(format('["windows-latest"{0}{1}]', vars.ENABLE_LINUX == 'true' && ', "ubuntu-latest"' || '', vars.ENABLE_MACOS == 'true' && ', "macos-latest"' || '')) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -87,12 +91,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Gate: 90 % line coverage on both platforms.
-          - os: ubuntu-latest
-            gate: "--fail-under-lines 90"
-          - os: windows-latest
-            gate: "--fail-under-lines 90"
+        # Gate: 90 % line coverage on every platform that runs.
+        os: ${{ fromJSON(format('["windows-latest"{0}]', vars.ENABLE_LINUX == 'true' && ', "ubuntu-latest"' || '')) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -121,7 +121,7 @@ jobs:
           echo "::notice title=coverage ${{ matrix.os }}::${total}"
           low=$(awk '$1 ~ /\.rs$/ && $10+0 < 80 {print $1" "$10}' cov.txt | head -20 | sed ':a;N;$!ba;s/\n/%0A/g')
           [ -n "$low" ] && echo "::notice title=files under 80 % lines::${low}"
-          cargo llvm-cov report ${{ matrix.gate }} > /dev/null
+          cargo llvm-cov report --fail-under-lines 90 > /dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lcov-${{ matrix.os }}
