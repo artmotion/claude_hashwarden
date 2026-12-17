@@ -358,10 +358,21 @@ fn privilege_split_binary() {
             .arg(&e.config);
         c
     };
-    bin()
-        .args(["config", "check"])
-        .assert()
-        .stdout(predicate::str::contains("privilege split active"));
+    let check = bin().args(["config", "check"]).assert();
+    let out = String::from_utf8_lossy(&check.get_output().stdout).to_string();
+    let err = String::from_utf8_lossy(&check.get_output().stderr).to_string();
+    assert!(out.contains("privilege split active"), "{out}");
+    assert!(
+        !err.contains("restricted token"),
+        "restricted start failed: {err}"
+    );
+    if cfg!(windows) {
+        // The worker really runs restricted.
+        assert!(out.contains("Administrators group is deny-only"), "{out}");
+        assert!(out.contains("integrity level medium"), "{out}");
+    } else {
+        assert!(out.contains("worker: uid"), "{out}");
+    }
     bin()
         .arg("init")
         .assert()
