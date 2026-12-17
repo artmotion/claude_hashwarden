@@ -2,3 +2,5 @@
 *.profraw
 lcov.info
 /coverage
+/ci-report/
+/dist/

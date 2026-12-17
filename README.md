@@ -105,6 +105,21 @@ Started with read privileges, Hashwarden runs as two processes:
 
 The reader only hands over a `data_dir` that is new, empty or already a Hashwarden data directory, and never one directly below the root of a drive. `--no-split` or `HASHWARDEN_SPLIT=0` turns the split off. `config check` shows whether it is active and how restricted the worker is.
 
+## Building and checking locally
+
+`docker/Dockerfile` is the build environment (Debian 13, official Rust image, cargo-deny, cargo-llvm-cov). It runs the same checks as GitHub CI.
+
+```bat
+_build.bat            :: build the image hashwarden_build (once, and after Dockerfile changes)
+_start.bat            :: all checks: fmt clippy test coverage deny release
+_start.bat test       :: only some stages
+_start.bat windows    :: experimental: Windows .exe via MinGW (CI uses MSVC)
+```
+
+On Linux/macOS use `_build.sh` / `_start.sh`. The summary is written to `ci-report/summary.txt` (one log per stage next to it), binaries to `dist/`. Build output and crate downloads live in Docker volumes (`hashwarden_target`, `hashwarden_cargo_*`), so only the first run compiles DuckDB (ca. 15-20 min).
+
+The Windows-specific code (privilege split with restricted token, backup semantics) is only tested on Windows itself: in CI, or natively with `cargo test --workspace` in an elevated and a normal prompt.
+
 ## Exit codes
 
 | Command | 0 | 1 | 2 |
