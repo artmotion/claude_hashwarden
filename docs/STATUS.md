@@ -2,6 +2,15 @@
 
 Mirror of the newest entry in the 2ndBrain note "Hashwarden Progress Log". Update both together.
 
+## Step D (2026-12-17): restricted Windows worker, 3M-file test, dependency review
+
+- Windows worker runs with a restricted token (CreateRestrictedToken + CreateProcessAsUserW): Administrators, "local admin account" and Backup Operators deny-only, all privileges removed except SeChangeNotify, medium integrity, user as owner and default DACL user + SYSTEM. Only the channel pipes and std handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). Fallback with a warning if the restricted start fails.
+- The reader prepares the data_dir for the worker (Windows: inheritable full control for the user; Linux root: lchown to the worker user), only for new, empty or Hashwarden directories, never near a root.
+- `config check` in the worker shows its uid/caps (Linux) or group and integrity state (Windows).
+- 3M-file test on both backends (see README table): flat memory, all 4,006 changes found exactly, dupes identical on both backends.
+- Parquet dupes reworked: DuckDB only finds duplicate sizes, candidates are spilled to a temporary SQLite store and sorted on disk. Sorting wide rows in DuckDB failed at 256 MB with 6M rows.
+- DuckDB locked down (no extensions, allowed_directories, lock_configuration), DuckDB default features off (no download code, 198 -> 177 crates), `forbid(unsafe_code)` outside hashwarden-os, CI actions pinned to SHAs, read-only token, Dependabot. Details: docs/SECURITY-REVIEW.md.
+
 ## Step B (2026-12-16): Parquet + DuckDB backend
 
 - `backend = "parquet"` (+ `query_memory_mb`, default 512). `data_dir/parquet/catalog.json` + `run-NNNNNN/files.parquet` (ZSTD, row groups max 16k rows / 64 MB, sort-key order) + `skips.jsonl`. Runs are immutable once finished; unfinished runs are `.part` files and get removed.

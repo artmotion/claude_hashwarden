@@ -5,6 +5,8 @@
 //! privileged reader ("broker") and starts itself again as an unprivileged
 //! worker that does everything else. See `hashwarden_os::broker`.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::OsString;
 
 use hashwarden_os::broker::{self, BrokerClient, SplitPlan};
@@ -19,6 +21,7 @@ fn main() {
                     eprintln!("error: worker could not drop privileges: {e}");
                     std::process::exit(2);
                 }
+                hashwarden::cli::set_worker_lines(broker::worker_status());
                 hashwarden::cli::set_fs(Box::new(client));
             }
             Err(e) => {
@@ -30,6 +33,11 @@ fn main() {
         let plan = broker::plan(&args);
         match &plan {
             SplitPlan::Split { .. } => {
+                if let Some(dir) = hashwarden::cli::data_dir_for(&args)
+                    && let Some(note) = broker::prepare_data_dir(&dir, &plan)
+                {
+                    eprintln!("warning: {note}");
+                }
                 match broker::run_broker(&args, &plan, hashwarden_os::cpu_count().clamp(2, 16)) {
                     Ok(code) => std::process::exit(code),
                     Err(e) => hashwarden::cli::set_split_note(format!(

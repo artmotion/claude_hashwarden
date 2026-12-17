@@ -8,6 +8,7 @@
 //! streams ([`RecordIter`]), so compare, quick check and duplicate search
 //! never need a whole run in memory.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use hashwarden_core::model::{FileRecord, RunInfo, RunMode, SkipRecord};

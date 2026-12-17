@@ -31,7 +31,7 @@ use hashwarden_core::model::{
 };
 use hashwarden_core::rules::SkipReason;
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
@@ -218,7 +218,6 @@ fn to_batch(run: i64, files: &[FileRecord]) -> Result<RecordBatch> {
 /// (DuckDB may write strings or lists with other physical types).
 struct Cols {
     cols: Vec<ArrayRef>,
-    galgo: Option<ArrayRef>,
 }
 
 impl Cols {
@@ -231,13 +230,7 @@ impl Cols {
                 .ok_or_else(|| StoreError::Corrupt(format!("column {} missing", f.name())))?;
             cols.push(norm(c, f.data_type())?);
         }
-        let opt = |name: &str, t: &DataType| -> Result<Option<ArrayRef>> {
-            batch.column_by_name(name).map(|c| norm(c, t)).transpose()
-        };
-        Ok(Cols {
-            cols,
-            galgo: opt("galgo", &DataType::Utf8)?,
-        })
+        Ok(Cols { cols })
     }
 
     fn str(&self, c: usize, i: usize) -> Option<String> {
@@ -304,17 +297,6 @@ impl Cols {
             hashes,
         })
     }
-
-    fn candidate(&self, i: usize) -> Result<DupeCandidate> {
-        let algo = match &self.galgo {
-            Some(a) => a.as_string::<i32>().value(i).to_string(),
-            None => return Err(StoreError::Corrupt("galgo column missing".into())),
-        };
-        Ok(DupeCandidate {
-            algo,
-            record: self.record(i)?,
-        })
-    }
 }
 
 fn norm(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
@@ -329,32 +311,35 @@ fn norm(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     }
 }
 
-/// Streams rows out of a Parquet file. Keeps an optional temp file alive
-/// (dropped after the reader, which matters on Windows).
+type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+
+/// Turns a stream of record batches (a Parquet file, or a DuckDB result
+/// streamed from a worker thread) into rows, one batch in memory at a time.
 struct RowStream<T> {
-    reader: ParquetRecordBatchReader,
+    batches: Batches,
     current: Option<(Cols, usize, usize)>,
     make: fn(&Cols, usize) -> Result<T>,
-    _keep: Option<tempfile::TempPath>,
     failed: bool,
 }
 
 impl<T> RowStream<T> {
-    fn open(
-        path: &Path,
-        make: fn(&Cols, usize) -> Result<T>,
-        keep: Option<tempfile::TempPath>,
-    ) -> Result<Self> {
+    fn new(batches: Batches, make: fn(&Cols, usize) -> Result<T>) -> Self {
+        RowStream {
+            batches,
+            current: None,
+            make,
+            failed: false,
+        }
+    }
+
+    fn open(path: &Path, make: fn(&Cols, usize) -> Result<T>) -> Result<Self> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?
             .with_batch_size(READ_BATCH)
             .build()?;
-        Ok(RowStream {
-            reader,
-            current: None,
+        Ok(Self::new(
+            Box::new(reader.map(|b| b.map_err(StoreError::from))),
             make,
-            _keep: keep,
-            failed: false,
-        })
+        ))
     }
 }
 
@@ -375,7 +360,7 @@ impl<T> Iterator for RowStream<T> {
                 }
                 return Some(row);
             }
-            match self.reader.next()? {
+            match self.batches.next()? {
                 Ok(batch) => match Cols::new(&batch) {
                     Ok(cols) => self.current = Some((cols, 0, batch.num_rows())),
                     Err(e) => {
@@ -385,12 +370,29 @@ impl<T> Iterator for RowStream<T> {
                 },
                 Err(e) => {
                     self.failed = true;
-                    return Some(Err(e.into()));
+                    return Some(Err(e));
                 }
             }
         }
     }
 }
+
+/// Keeps the temporary spill directory alive while its rows are read.
+struct Spilled {
+    inner: DupeIter,
+    _dir: tempfile::TempDir,
+}
+
+impl Iterator for Spilled {
+    type Item = Result<DupeCandidate>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
+/// Above this many distinct duplicate sizes the size filter is skipped (it
+/// would cost more memory than it saves); every file is spilled instead.
+const MAX_SIZE_FILTER: usize = 2_000_000;
 
 fn sql_str(p: &Path) -> String {
     format!("'{}'", p.display().to_string().replace('\'', "''"))
@@ -486,15 +488,32 @@ impl ParquetStore {
         Ok(self.run_dir(run).join("files.parquet"))
     }
 
+    /// A DuckDB connection locked down to this store: no extension loading,
+    /// file access only below `parquet/` and `tmp/`, memory limit, and the
+    /// configuration frozen so queries cannot undo any of it.
     fn duckdb(&self) -> Result<duckdb::Connection> {
         let conn = duckdb::Connection::open_in_memory()?;
         let spill = self.tmp.join("duckdb");
         std::fs::create_dir_all(&spill)?;
         conn.execute_batch(&format!(
-            "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; \
-             SET memory_limit = '{}MB'; SET temp_directory = {}; SET enable_progress_bar = false;",
-            self.memory_mb,
-            sql_str(&spill)
+            "SET autoinstall_known_extensions = false;
+             SET autoload_known_extensions = false;
+             SET allow_community_extensions = false;
+             SET allow_persistent_secrets = false;
+             SET enable_progress_bar = false;
+             SET memory_limit = '{mem}MB';
+             SET threads = {threads};
+             SET preserve_insertion_order = false;
+             SET temp_directory = {spill};
+             SET allowed_directories = [{root}, {tmp}];
+             SET enable_external_access = false;
+             SET lock_configuration = true;",
+            mem = self.memory_mb,
+            // More threads need more sort buffers; four is plenty here.
+            threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
+            spill = sql_str(&spill),
+            root = sql_str(&self.root),
+            tmp = sql_str(&self.tmp),
         ))?;
         Ok(conn)
     }
@@ -518,6 +537,32 @@ impl ParquetStore {
             }
         }
         Ok(())
+    }
+
+    /// File sizes that occur more than once among regular, hashed files, or
+    /// `None` when there are too many of them to be worth filtering by.
+    fn duplicate_sizes(
+        &self,
+        paths: &[PathBuf],
+        min: u64,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        let conn = self.duckdb()?;
+        let list: Vec<String> = paths.iter().map(|p| sql_str(p)).collect();
+        let mut st = conn.prepare(&format!(
+            "SELECT size FROM read_parquet([{}])
+             WHERE kind = 'file' AND status IN ('hashed', 'carried') AND size >= {min}
+             GROUP BY size HAVING count(*) > 1",
+            list.join(", ")
+        ))?;
+        let mut rows = st.query([])?;
+        let mut out = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            if out.len() >= MAX_SIZE_FILTER {
+                return Ok(None);
+            }
+            out.insert(row.get::<_, u64>(0)?);
+        }
+        Ok(Some(out))
     }
 
     /// Run an ad-hoc SQL query and return it as a text table. Views:
@@ -705,66 +750,62 @@ impl Store for ParquetStore {
 
     fn files_sorted(&self, run: i64) -> Result<RecordIter> {
         let path = self.files_path(run)?;
-        Ok(Box::new(RowStream::open(&path, Cols::record, None)?))
+        Ok(Box::new(RowStream::open(&path, Cols::record)?))
     }
 
+    /// Duplicate candidates with flat memory at any scale:
+    ///
+    /// 1. DuckDB finds the file sizes that occur more than once (a narrow
+    ///    GROUP BY over two columns, cheap even for 100M rows).
+    /// 2. The candidate rows are streamed out of the run files and spilled
+    ///    into a temporary SQLite store below `tmp/`.
+    /// 3. That store's own duplicate query (sorted on disk) streams them back.
+    ///
+    /// Sorting the wide rows inside DuckDB was faster but needed memory that
+    /// grew with the row count (it failed at 256 MB with 6M rows).
     fn dupe_candidates(&self, runs: &[i64], min_size: u64) -> Result<DupeIter> {
         let mut paths = Vec::new();
         for r in runs {
-            paths.push(sql_str(&self.files_path(*r)?));
+            paths.push(self.files_path(*r)?);
         }
         if paths.is_empty() {
             return Ok(Box::new(std::iter::empty()));
         }
-        let conn = self.duckdb()?;
-        // Rank of every algorithm, strongest highest, decided in Rust.
-        let mut ranked: Vec<&str> = hashwarden_core::algo::ALGORITHMS
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        ranked.sort_by_key(|a| hashwarden_core::algo::strength(a));
-        let values: Vec<String> = ranked
-            .iter()
-            .enumerate()
-            .map(|(i, a)| format!("('{a}', {i})"))
-            .collect();
-        let out = tempfile::Builder::new()
-            .prefix("dupes-")
-            .suffix(".parquet")
-            .tempfile_in(&self.tmp)?
-            .into_temp_path();
         let min = min_size.max(1);
-        conn.execute_batch(&format!(
-            "CREATE TEMP TABLE strength(algo VARCHAR, rank INTEGER);
-             INSERT INTO strength VALUES {values};
-             COPY (
-               WITH c AS (
-                 SELECT * FROM read_parquet([{files}])
-                 WHERE kind = 'file' AND status IN ('hashed', 'carried') AND size >= {min}
-               ),
-               s AS (SELECT size, count(*) AS n FROM c GROUP BY size HAVING count(*) > 1),
-               pairs AS (SELECT c.size, s.n, unnest(c.hash_algos) AS algo FROM c JOIN s USING (size)),
-               common AS (SELECT size, algo FROM pairs GROUP BY size, algo, n HAVING count(*) = n),
-               best AS (
-                 SELECT size, arg_max(algo, st.rank) AS galgo
-                 FROM common JOIN strength st USING (algo) GROUP BY size
-               )
-               SELECT c.*, best.galgo,
-                      c.hash_values[list_position(c.hash_algos, best.galgo)] AS gval
-               FROM c JOIN best USING (size)
-               ORDER BY c.size DESC, gval, c.skey, c.run_id
-             ) TO {out} (FORMAT parquet, COMPRESSION zstd);",
-            files = paths.join(", "),
-            values = values.join(", "),
-            out = sql_str(&out),
-        ))?;
-        drop(conn);
-        let path = out.to_path_buf();
-        Ok(Box::new(RowStream::open(
-            &path,
-            Cols::candidate,
-            Some(out),
-        )?))
+        let sizes = self.duplicate_sizes(&paths, min)?;
+        let spill_dir = tempfile::Builder::new()
+            .prefix("dupes-")
+            .tempdir_in(&self.tmp)?;
+        let mut spill = crate::SqliteStore::open(&spill_dir.path().join("spill.db"))?;
+        let mut ids = Vec::new();
+        let mut buf = Vec::with_capacity(2000);
+        for path in &paths {
+            let id = spill.begin_run("spill", "", RunMode::Full, 0)?;
+            for rec in RowStream::open(path, Cols::record)? {
+                let rec = rec?;
+                let wanted = rec.meta.kind == Some(FileKind::File)
+                    && matches!(rec.status, EntryStatus::Hashed | EntryStatus::Carried)
+                    && rec.meta.size >= min
+                    && sizes.as_ref().is_none_or(|s| s.contains(&rec.meta.size));
+                if wanted {
+                    buf.push(rec);
+                    if buf.len() == 2000 {
+                        spill.append_batch(id, &buf, &[])?;
+                        buf.clear();
+                    }
+                }
+            }
+            spill.append_batch(id, &buf, &[])?;
+            buf.clear();
+            spill.finish_run(id, 1)?;
+            ids.push(id);
+        }
+        let inner = spill.dupe_candidates(&ids, min)?;
+        drop(spill);
+        Ok(Box::new(Spilled {
+            inner,
+            _dir: spill_dir,
+        }))
     }
 
     fn skips(&self, run: i64) -> Result<Vec<SkipRecord>> {
@@ -1046,6 +1087,13 @@ mod tests {
         assert!(t.contains("abcd") && t.contains("md5"), "{t}");
         assert!(s.sql("SELECT id, files FROM runs").unwrap().contains("| 1"));
         assert!(s.sql("SELECT nonsense FROM nowhere").is_err());
+        // Locked down: no files outside the store, no settings changes, no extensions.
+        let outside = dir.path().join("outside.csv");
+        std::fs::write(&outside, "a\n1\n").unwrap();
+        let q = format!("SELECT * FROM read_csv({})", sql_str(&outside));
+        assert!(s.sql(&q).is_err(), "read outside the store must fail");
+        assert!(s.sql("SET enable_external_access = true").is_err());
+        assert!(s.sql("INSTALL httpfs").is_err());
 
         // Corrupt and future catalogs are refused.
         drop(s);

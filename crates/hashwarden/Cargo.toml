@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "hashwarden"
 description = "File integrity monitor (Tripwire/AIDE-like) and duplicate finder: reads every file once, many hash algorithms in parallel"
 version.workspace = true

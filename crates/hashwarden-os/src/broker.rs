@@ -752,7 +752,7 @@ pub fn run_broker(
     threads: usize,
 ) -> io::Result<i32> {
     let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(args.iter().skip(1));
     #[cfg(unix)]
     {
@@ -811,26 +811,48 @@ pub fn run_broker(
         let resp_r: OwnedHandle = resp_r.into();
         crate::win::set_inheritable(&req_w, true)?;
         crate::win::set_inheritable(&resp_r, true)?;
-        cmd.env(
-            ENV_CHANNEL,
-            format!(
-                "{},{}",
-                req_w.as_raw_handle() as usize,
-                resp_r.as_raw_handle() as usize
-            ),
+        let chan_value = format!(
+            "{},{}",
+            req_w.as_raw_handle() as usize,
+            resp_r.as_raw_handle() as usize
         );
-        let mut child = cmd.spawn()?;
+        let wait: Box<dyn FnOnce() -> io::Result<i32>>;
+        let target: usize;
+        let worker_args: Vec<std::ffi::OsString> = args.iter().skip(1).cloned().collect();
+        match crate::win::spawn_restricted(
+            &exe,
+            &worker_args,
+            &[(ENV_CHANNEL.to_string(), chan_value.clone())],
+            &[req_w.as_raw_handle(), resp_r.as_raw_handle()],
+        ) {
+            Ok(child) => {
+                target = child.raw();
+                wait = Box::new(move || child.wait());
+            }
+            Err(e) => {
+                // Fall back to a worker with all privileges removed but still
+                // in the Administrators group, and say so loudly.
+                eprintln!(
+                    "warning: could not start the worker with a restricted token ({e}); \
+                     the worker keeps the Administrators group (privileges are still removed)"
+                );
+                cmd.env(ENV_CHANNEL, &chan_value);
+                let mut child = cmd.spawn()?;
+                target = child.as_raw_handle() as usize;
+                wait = Box::new(move || child.wait().map(exit_code));
+            }
+        }
         drop(req_w);
         drop(resp_r);
         let chan = ServerChannel {
             rx: File::from(OwnedHandle::from(req_r)),
             tx: File::from(OwnedHandle::from(resp_w)),
-            target: child.as_raw_handle() as usize,
+            target,
         };
         let served = serve(chan, threads);
-        let status = child.wait()?;
+        let code = wait()?;
         served?;
-        Ok(exit_code(status))
+        Ok(code)
     }
 }
 
@@ -884,6 +906,121 @@ fn open_worker_channel(value: &str) -> io::Result<ClientChannel> {
             })
         }
     }
+}
+
+/// In the worker: how restricted this process is, for `config check`.
+pub fn worker_status() -> Vec<(bool, String)> {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain getters.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let caps = has_read_search_cap();
+        vec![
+            (euid != 0, format!("worker: uid {euid}, gid {egid}")),
+            (
+                !caps,
+                if caps {
+                    "worker: still has CAP_DAC_READ_SEARCH".to_string()
+                } else {
+                    "worker: no read-bypass capability".to_string()
+                },
+            ),
+        ]
+    }
+    #[cfg(windows)]
+    {
+        crate::win::token_status()
+    }
+}
+
+/// Where the worker writes: refuse anything that does not look like a
+/// Hashwarden data directory, so a wrong `data_dir` (say `C:\` or `/`) can
+/// never be handed over to the worker account.
+pub fn data_dir_is_safe(dir: &Path, created: bool) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!(
+            "data_dir {} is not an absolute path",
+            dir.display()
+        ));
+    }
+    let depth = dir
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    if depth < 2 {
+        return Err(format!(
+            "data_dir {} is too close to the root of the file system",
+            dir.display()
+        ));
+    }
+    if created {
+        return Ok(());
+    }
+    let marker = dir.join("hashwarden.db").exists() || dir.join("parquet/catalog.json").exists();
+    let empty = std::fs::read_dir(dir)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false);
+    if marker || empty {
+        Ok(())
+    } else {
+        Err(format!(
+            "data_dir {} is neither empty nor a Hashwarden data directory",
+            dir.display()
+        ))
+    }
+}
+
+/// In the broker, before the worker starts: create the data_dir and make it
+/// writable for the worker account. Returns a note for the user when it
+/// could not (the worker then reports the access problem itself).
+pub fn prepare_data_dir(dir: &Path, plan: &SplitPlan) -> Option<String> {
+    let created = !dir.exists();
+    if created && let Err(e) = std::fs::create_dir_all(dir) {
+        return Some(format!("cannot create data_dir {}: {e}", dir.display()));
+    }
+    if let Err(why) = data_dir_is_safe(dir, created) {
+        return Some(format!("{why}; not handing it to the worker"));
+    }
+    #[cfg(unix)]
+    {
+        if let SplitPlan::Split {
+            user: Some((uid, gid, name)),
+        } = plan
+            && let Err(e) = chown_tree(dir, *uid, *gid)
+        {
+            return Some(format!(
+                "cannot give data_dir {} to user {name}: {e}",
+                dir.display()
+            ));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        let _ = plan;
+        crate::win::grant_user_full_control(dir).err().map(|e| {
+            format!(
+                "cannot grant the worker access to data_dir {}: {e}",
+                dir.display()
+            )
+        })
+    }
+}
+
+/// `lchown` a directory tree (never follows symlinks).
+#[cfg(unix)]
+fn chown_tree(dir: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.uid() != uid || meta.gid() != gid {
+        std::os::unix::fs::lchown(dir, Some(uid), Some(gid))?;
+    }
+    if meta.is_dir() {
+        for e in std::fs::read_dir(dir)? {
+            chown_tree(&e?.path(), uid, gid)?;
+        }
+    }
+    Ok(())
 }
 
 /// In the worker: give up every privilege that is not needed. Unix workers
@@ -1077,6 +1214,56 @@ mod tests {
             .0,
             Body::Text { .. }
         ));
+    }
+
+    #[test]
+    fn data_dir_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("data");
+        // Relative and near-root paths are never handed over.
+        assert!(data_dir_is_safe(Path::new("data"), true).is_err());
+        let root = if cfg!(windows) {
+            Path::new("C:\\")
+        } else {
+            Path::new("/")
+        };
+        assert!(data_dir_is_safe(root, true).is_err());
+        assert!(data_dir_is_safe(&root.join("var"), true).is_err());
+        // Newly created, empty, or a Hashwarden directory: fine.
+        std::fs::create_dir(&d).unwrap();
+        assert!(data_dir_is_safe(&d, true).is_ok());
+        assert!(data_dir_is_safe(&d, false).is_ok());
+        std::fs::write(d.join("other.txt"), b"x").unwrap();
+        assert!(data_dir_is_safe(&d, false).is_err(), "foreign content");
+        std::fs::write(d.join("hashwarden.db"), b"").unwrap();
+        assert!(data_dir_is_safe(&d, false).is_ok());
+        // prepare: creates missing directories; refuses foreign ones.
+        let plan = SplitPlan::Direct(String::new());
+        let fresh = dir.path().join("fresh/dir");
+        let note = prepare_data_dir(&fresh, &plan);
+        assert!(fresh.is_dir());
+        if cfg!(unix) {
+            assert!(note.is_none(), "{note:?}");
+        }
+        std::fs::remove_file(d.join("hashwarden.db")).unwrap();
+        assert!(prepare_data_dir(&d, &plan).unwrap().contains("not handing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chown_tree_to_own_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/b/f"), b"x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("a/link")).unwrap();
+        // SAFETY: plain getters.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        chown_tree(dir.path(), uid, gid).unwrap();
+        let plan = SplitPlan::Split {
+            user: Some((uid, gid, "me".into())),
+        };
+        assert!(prepare_data_dir(&dir.path().join("new"), &plan).is_none());
+        assert!(!worker_status().is_empty());
     }
 
     #[test]

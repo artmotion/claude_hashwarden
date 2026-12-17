@@ -268,3 +268,514 @@ pub fn remove_all_privileges() -> io::Result<usize> {
         if ok == 0 { Err(e) } else { Ok(removed) }
     }
 }
+
+// ------------------------------------------------------------------
+// Restricted worker process (privilege split on Windows)
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::RawHandle;
+use windows_sys::Win32::Foundation::{GENERIC_ALL, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::{
+    ACL, ACL_REVISION, AddAccessAllowedAce, CheckTokenMembership, CreateRestrictedToken,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GetLengthSid, InitializeAcl, PSID,
+    SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_USER, TokenDefaultDacl, TokenIntegrityLevel,
+    TokenOwner, TokenUser,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+/// Groups that become deny-only in the worker token: Administrators,
+/// "local account and member of Administrators", Backup Operators.
+const DENY_ONLY: [&str; 3] = ["S-1-5-32-544", "S-1-5-114", "S-1-5-32-551"];
+/// Medium mandatory integrity level.
+const MEDIUM_IL: &str = "S-1-16-8192";
+const SYSTEM_SID: &str = "S-1-5-18";
+const SE_GROUP_INTEGRITY: u32 = 0x20;
+
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// A SID allocated by `ConvertStringSidToSidW`, freed on drop.
+struct Sid(PSID);
+
+impl Sid {
+    fn parse(s: &str) -> io::Result<Sid> {
+        let w = wide(std::ffi::OsStr::new(s));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: valid NUL-terminated string; `sid` receives a LocalAlloc'd SID.
+        if unsafe { ConvertStringSidToSidW(w.as_ptr(), &mut sid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sid(sid))
+    }
+}
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: allocated with LocalAlloc by ConvertStringSidToSidW.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn sid_string(sid: PSID) -> String {
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: valid SID; output is LocalAlloc'd and freed below.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut out) == 0 {
+            return "?".into();
+        }
+        let mut n = 0;
+        while *out.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(out, n));
+        LocalFree(out.cast());
+        s
+    }
+}
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: we own this handle.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Read a variable-size token information block.
+fn token_info(token: HANDLE, class: i32) -> io::Result<Vec<u64>> {
+    let mut len = 0u32;
+    // SAFETY: size query, then a buffer of that size (u64 for alignment).
+    unsafe {
+        GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8) + 1];
+        if GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut len,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+}
+
+/// User SID of the current process, as a string.
+fn current_user_sid() -> io::Result<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own process token, closed by `Handle`.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let token = Handle(token);
+    let buf = token_info(token.0, TokenUser)?;
+    // SAFETY: buffer holds a TOKEN_USER followed by its SID.
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    Ok(sid_string(user.User.Sid))
+}
+
+/// Build the worker token: Administrators (and friends) deny-only, every
+/// privilege except SeChangeNotify removed, medium integrity, the user as
+/// owner of new objects and a default DACL of user + SYSTEM.
+fn restricted_token() -> io::Result<Handle> {
+    // SAFETY: standard token calls; every buffer outlives the call using it.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &mut token,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Handle(token);
+        let sids: Vec<Sid> = DENY_ONLY
+            .iter()
+            .map(|s| Sid::parse(s))
+            .collect::<io::Result<_>>()?;
+        let disable: Vec<SID_AND_ATTRIBUTES> = sids
+            .iter()
+            .map(|s| SID_AND_ATTRIBUTES {
+                Sid: s.0,
+                Attributes: 0,
+            })
+            .collect();
+        let mut rt: HANDLE = std::ptr::null_mut();
+        if CreateRestrictedToken(
+            token.0,
+            DISABLE_MAX_PRIVILEGE,
+            disable.len() as u32,
+            disable.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut rt,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let rt = Handle(rt);
+
+        // Medium integrity.
+        let medium = Sid::parse(MEDIUM_IL)?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: medium.0,
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        if SetTokenInformation(
+            rt.0,
+            TokenIntegrityLevel,
+            (&label as *const TOKEN_MANDATORY_LABEL).cast(),
+            (std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + GetLengthSid(medium.0) as usize) as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Owner of new objects = the user, not the (now deny-only) Administrators group.
+        let ubuf = token_info(rt.0, TokenUser)?;
+        let user = (*(ubuf.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let owner = TOKEN_OWNER { Owner: user };
+        if SetTokenInformation(
+            rt.0,
+            TokenOwner,
+            (&owner as *const TOKEN_OWNER).cast(),
+            std::mem::size_of::<TOKEN_OWNER>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Default DACL for objects without inherited ACEs: user + SYSTEM.
+        let system = Sid::parse(SYSTEM_SID)?;
+        let mut acl = vec![0u64; 64]; // 512 bytes, plenty for two ACEs
+        let pacl = acl.as_mut_ptr() as *mut ACL;
+        if InitializeAcl(pacl, 512, ACL_REVISION) == 0
+            || AddAccessAllowedAce(pacl, ACL_REVISION, GENERIC_ALL, user) == 0
+            || AddAccessAllowedAce(pacl, ACL_REVISION, GENERIC_ALL, system.0) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: pacl };
+        if SetTokenInformation(
+            rt.0,
+            TokenDefaultDacl,
+            (&dacl as *const TOKEN_DEFAULT_DACL).cast(),
+            std::mem::size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(rt)
+    }
+}
+
+/// Quote one argument for the Windows command line (CommandLineToArgvW rules).
+fn quote_arg(arg: &std::ffi::OsStr, out: &mut Vec<u16>) {
+    let a: Vec<u16> = arg.encode_wide().collect();
+    let needs = a.is_empty()
+        || a.iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs {
+        out.extend_from_slice(&a);
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0;
+    for &c in &a {
+        if c == b'\\' as u16 {
+            backslashes += 1;
+        } else {
+            if c == b'"' as u16 {
+                out.extend(std::iter::repeat_n(b'\\' as u16, backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+    out.push(b'"' as u16);
+}
+
+/// Full command line: program followed by the arguments.
+pub fn command_line(exe: &Path, args: &[OsString]) -> Vec<u16> {
+    let mut line = Vec::new();
+    quote_arg(exe.as_os_str(), &mut line);
+    for a in args {
+        line.push(b' ' as u16);
+        quote_arg(a, &mut line);
+    }
+    line.push(0);
+    line
+}
+
+fn env_block(extra: &[(String, String)]) -> Vec<u16> {
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| k.eq_ignore_ascii_case(e)))
+        .collect();
+    vars.extend(extra.iter().map(|(k, v)| (k.into(), v.into())));
+    vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (k, v) in vars {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// A worker process started with the restricted token.
+pub struct RestrictedChild {
+    process: Handle,
+}
+
+impl RestrictedChild {
+    /// Raw process handle (for `DuplicateHandle` targets).
+    pub fn raw(&self) -> usize {
+        self.process.0 as usize
+    }
+
+    /// Wait for the worker and return its exit code.
+    pub fn wait(&self) -> io::Result<i32> {
+        let mut code = 0u32;
+        // SAFETY: valid process handle we own.
+        unsafe {
+            if WaitForSingleObject(self.process.0, INFINITE) == WAIT_FAILED
+                || GetExitCodeProcess(self.process.0, &mut code) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(code as i32)
+    }
+}
+
+/// Start `exe args` with the restricted token. Only `inherit` (plus copies
+/// of our standard handles) are inherited.
+pub fn spawn_restricted(
+    exe: &Path,
+    args: &[OsString],
+    env: &[(String, String)],
+    inherit: &[RawHandle],
+) -> io::Result<RestrictedChild> {
+    let token = restricted_token()?;
+    let mut cmd = command_line(exe, args);
+    let app = wide(exe.as_os_str());
+    let envb = env_block(env);
+    // SAFETY: standard extended-startup-info process creation; all buffers
+    // (attribute list, handle list, strings) live until CreateProcessAsUserW returns.
+    unsafe {
+        let me = GetCurrentProcess();
+        // Inheritable copies of stdin/stdout/stderr.
+        let mut std_dups: Vec<Handle> = Vec::new();
+        let mut std_h = [std::ptr::null_mut(); 3];
+        for (i, which) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .enumerate()
+        {
+            let h = GetStdHandle(which);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut dup: HANDLE = std::ptr::null_mut();
+            if DuplicateHandle(me, h, me, &mut dup, 0, 1, DUPLICATE_SAME_ACCESS) != 0 {
+                std_h[i] = dup;
+                std_dups.push(Handle(dup));
+            }
+        }
+        let mut list: Vec<HANDLE> = inherit.iter().map(|h| *h as HANDLE).collect();
+        list.extend(std_dups.iter().map(|h| h.0));
+
+        let mut size = 0usize;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        let mut attr = vec![0u64; size.div_ceil(8)];
+        let attr_ptr = attr.as_mut_ptr().cast();
+        if InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut size) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ok = UpdateProcThreadAttribute(
+            attr_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            list.as_ptr().cast(),
+            list.len() * std::mem::size_of::<HANDLE>(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_ptr);
+            return Err(e);
+        }
+        let mut si: STARTUPINFOEXW = std::mem::zeroed();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = std_h[0];
+        si.StartupInfo.hStdOutput = std_h[1];
+        si.StartupInfo.hStdError = std_h[2];
+        si.lpAttributeList = attr_ptr;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessAsUserW(
+            token.0,
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            envb.as_ptr().cast(),
+            std::ptr::null(),
+            &si.StartupInfo,
+            &mut pi,
+        );
+        let err = io::Error::last_os_error();
+        DeleteProcThreadAttributeList(attr_ptr);
+        drop(std_dups);
+        if ok == 0 {
+            return Err(err);
+        }
+        CloseHandle(pi.hThread);
+        Ok(RestrictedChild {
+            process: Handle(pi.hProcess),
+        })
+    }
+}
+
+/// Give the current user full control of `dir` (inherited by everything
+/// below it), so the restricted worker can use it as its data_dir.
+pub fn grant_user_full_control(dir: &Path) -> io::Result<()> {
+    let user = Sid::parse(&current_user_sid()?)?;
+    let name = wide(dir.as_os_str());
+    // SAFETY: Get/SetNamedSecurityInfoW with buffers freed by LocalFree.
+    unsafe {
+        let mut old: *mut ACL = std::ptr::null_mut();
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: GENERIC_ALL,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: user.0.cast(),
+            },
+        };
+        let mut new: *mut ACL = std::ptr::null_mut();
+        let rc = SetEntriesInAclW(1, &ea, old, &mut new);
+        if rc != 0 {
+            LocalFree(sd);
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let rc = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new,
+            std::ptr::null(),
+        );
+        LocalFree(new.cast());
+        LocalFree(sd);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+    }
+    Ok(())
+}
+
+/// What the current process token can do (shown by `config check` in the worker).
+pub fn token_status() -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let admins = match Sid::parse(DENY_ONLY[0]) {
+        Ok(s) => s,
+        Err(e) => return vec![(false, format!("worker token: {e}"))],
+    };
+    let mut member = 0;
+    // SAFETY: null token = the calling thread's effective token.
+    let ok = unsafe { CheckTokenMembership(std::ptr::null_mut(), admins.0, &mut member) };
+    out.push(match (ok != 0, member != 0) {
+        (true, false) => (
+            true,
+            "worker: Administrators group is deny-only".to_string(),
+        ),
+        (true, true) => (
+            false,
+            "worker: Administrators group is ENABLED (not restricted)".to_string(),
+        ),
+        (false, _) => (
+            false,
+            format!(
+                "worker: membership check failed: {}",
+                io::Error::last_os_error()
+            ),
+        ),
+    });
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: our own token, closed by `Handle`.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0 {
+        let token = Handle(token);
+        if let Ok(buf) = token_info(token.0, TokenIntegrityLevel) {
+            // SAFETY: buffer holds a TOKEN_MANDATORY_LABEL.
+            let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid };
+            let s = sid_string(sid);
+            let name = match s.as_str() {
+                "S-1-16-4096" => "low",
+                "S-1-16-8192" => "medium",
+                "S-1-16-12288" => "high",
+                "S-1-16-16384" => "system",
+                _ => "unknown",
+            };
+            out.push((
+                name == "medium" || name == "low",
+                format!("worker: integrity level {name}"),
+            ));
+        }
+    }
+    out
+}

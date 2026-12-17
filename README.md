@@ -68,7 +68,20 @@ globs = ["*.log"]
 | `"sqlite"` (default) | one `hashwarden.db` | up to a few million files |
 | `"parquet"` | one immutable, ZSTD-compressed Parquet file per run plus `catalog.json`; DuckDB for the duplicate search and `hashwarden sql` | tens of millions of files |
 
-Both backends keep memory flat: runs are written and read as sorted streams, a compare is a merge join of two streams, added and removed files are paired as moves in a temporary on-disk table, and the duplicate search only holds one group of equal files at a time. With `parquet`, DuckDB sorts and groups out of core within `query_memory_mb` (default 512) and spills to `data_dir/tmp`.
+Both backends keep memory flat: runs are written and read as sorted streams, a compare is a merge join of two streams, added and removed files are paired as moves in a temporary on-disk table, and the duplicate search only holds one group of equal files at a time. With `parquet`, DuckDB finds the file sizes that occur more than once and the candidate rows are sorted on disk below `data_dir/tmp`. DuckDB runs locked down (no extensions, file access only inside the store, `query_memory_mb`, default 512).
+
+Measured with 3,000,500 files (release build, 2 cores, privilege split active):
+
+| Step | SQLite | Parquet |
+|---|---|---|
+| init (hash all) | 262 s, 29 MB | 262 s, 56 MB |
+| full check, no changes | 299 s, 57 MB | - |
+| quick check, 4,006 changes | 71 s, 84 MB | 42 s, 78 MB |
+| compare two runs | 26 s, 50 MB | 5 s, 42 MB |
+| dupes, one run (3M files) | 36 s, 62 MB | 55 s, 100 MB |
+| dupes, two runs (6M files) | 65 s, 64 MB | 106 s, 98 MB |
+
+Memory is the peak of both processes. It does not grow with the number of files.
 
 ```sh
 hashwarden sql "SELECT size, count(*) AS n FROM files WHERE run_id = 3 GROUP BY ALL ORDER BY n DESC LIMIT 10"
@@ -85,12 +98,12 @@ Started with read privileges, Hashwarden runs as two processes:
 
 | Started as | Worker runs as |
 |---|---|
-| Linux root | system user `hashwarden` (override with `HASHWARDEN_WORKER_USER`); give that user the `data_dir`. Without that user: one process plus a warning. |
+| Linux root | system user `hashwarden` (override with `HASHWARDEN_WORKER_USER`); the reader hands the `data_dir` over to that user. Without that user: one process plus a warning. |
 | Linux with `CAP_DAC_READ_SEARCH` | same user, all capabilities cleared, `no_new_privs` |
-| Windows, elevated / `SeBackupPrivilege` | same account, every token privilege removed except change-notify |
+| Windows, elevated / `SeBackupPrivilege` | restricted token: Administrators (and Backup Operators) deny-only, every privilege removed except change-notify, medium integrity; the reader grants the account access to the `data_dir` |
 | anything else | no split needed, one process |
 
-`--no-split` or `HASHWARDEN_SPLIT=0` turns it off. `config check` shows whether the split is active.
+The reader only hands over a `data_dir` that is new, empty or already a Hashwarden data directory, and never one directly below the root of a drive. `--no-split` or `HASHWARDEN_SPLIT=0` turns the split off. `config check` shows whether it is active and how restricted the worker is.
 
 ## Exit codes
 

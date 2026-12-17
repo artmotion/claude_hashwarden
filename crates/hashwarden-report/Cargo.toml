@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "hashwarden-report"
 description = "Hashwarden compare, duplicate detection and report rendering"
 version.workspace = true

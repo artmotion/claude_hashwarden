@@ -1,6 +1,7 @@
 //! Hashwarden core: algorithm registry, read-once hashing, configuration,
 //! rule engine and config validation. No OS specific code lives here.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod algo;

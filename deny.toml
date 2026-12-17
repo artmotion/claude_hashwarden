@@ -12,18 +12,27 @@ allow = [
     "Unlicense",
     "CC0-1.0",
     "MIT-0",
-    "ISC",
     "BSD-3-Clause",
-    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # chrono is unmaintained (no known vulnerability). It is pulled in by
+    # arrow-array/arrow-arith (Parquet + DuckDB backend) and cannot be
+    # removed without dropping arrow. Hashwarden never parses dates with it.
+    # Revisit when arrow moves to jiff/time.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; transitive via arrow" },
+]
 
 [bans]
 multiple-versions = "warn"
+# No "*" version requirements (workspace path crates are fine).
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

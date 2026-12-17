@@ -32,12 +32,30 @@ fn fs() -> &'static dyn FsAccess {
     FS.get().map(|b| b.as_ref()).unwrap_or(&Direct)
 }
 
+static WORKER_LINES: std::sync::OnceLock<Vec<(bool, String)>> = std::sync::OnceLock::new();
+
+/// In the worker: what this process may still do (shown by `config check`).
+pub fn set_worker_lines(lines: Vec<(bool, String)>) {
+    let _ = WORKER_LINES.set(lines);
+}
+
 fn privilege_lines() -> Vec<(bool, String)> {
     let mut lines = fs().privileges();
+    if let Some(w) = WORKER_LINES.get() {
+        lines.extend(w.iter().cloned());
+    }
     if let Some(note) = SPLIT_NOTE.get() {
         lines.push((false, note.clone()));
     }
     lines
+}
+
+/// The data_dir the given command line would use, if its config can be read.
+/// Used by the privileged reader to prepare that directory for the worker.
+pub fn data_dir_for(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    let cli = Cli::try_parse_from(args).ok()?;
+    let text = std::fs::read_to_string(config_path(&cli)).ok()?;
+    Some(Config::from_toml(&text).ok()?.data_dir())
 }
 use hashwarden_core::config::Backend;
 use hashwarden_os::walk::{WalkEvent, WalkOptions, walk};

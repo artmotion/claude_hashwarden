@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "hashwarden-os"
 description = "Hashwarden OS layer: walking, metadata, read-only opens, priority and privileges"
 version.workspace = true

@@ -1,6 +1,7 @@
 //! Hashwarden reports: compare two runs, find duplicates, render output.
 //! Everything works on streams, so report size does not depend on memory.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub(crate) use hashwarden_core::algo::strength;
